@@ -279,7 +279,7 @@ function buildWhereChains(
       if (
         Node.isPropertyAccessExpression(init) ||
         Node.isElementAccessExpression(init) ||
-        Node.isCallExpression(init)
+        (Node.isCallExpression(init) && !isSafePrimitiveCall(init))
       ) {
         return {
           skipReason: `Dynamic expression in "where.${name}" may hold filter operators and requires manual review`,
@@ -300,6 +300,34 @@ function buildWhereChains(
   }
   chains.push(...opChains);
 
+  return { chains };
+}
+
+const PRIMITIVE_CONVERSION_CALLEES = new Set([
+  'Number',
+  'String',
+  'Boolean',
+  'parseInt',
+  'parseFloat',
+]);
+
+function isSafePrimitiveCall(node: Node): boolean {
+  if (!Node.isCallExpression(node)) return false;
+  const expr = node.getExpression();
+  return Node.isIdentifier(expr) && PRIMITIVE_CONVERSION_CALLEES.has(expr.getText());
+}
+
+function buildProjectionChains(
+  options: Map<string, { node: Node; valueText: string }>,
+): { chains: string[] } | { skipReason: string } {
+  const chains: string[] = [];
+  for (const key of ['select', 'include'] as const) {
+    const opt = options.get(key);
+    if (!opt) continue;
+    const res = extractSimpleTrueFields(opt.node, key);
+    if ('skipReason' in res) return res;
+    chains.push(`.${key}(${res.fields.join(', ')})`);
+  }
   return { chains };
 }
 
@@ -528,7 +556,7 @@ function buildReplacement(
 
   if (methodName === 'create') {
     for (const key of options.keys()) {
-      if (key !== 'data') {
+      if (key !== 'data' && key !== 'select' && key !== 'include') {
         return { skipReason: `Option "${key}" in "create" requires manual review` };
       }
     }
@@ -536,7 +564,9 @@ function buildReplacement(
     if (!data) {
       return { skipReason: `Method "create" without "data" requires manual review` };
     }
-    return { replacement: `${base}.create(${data.valueText})` };
+    const proj = buildProjectionChains(options);
+    if ('skipReason' in proj) return proj;
+    return { replacement: `${base}${proj.chains.join('')}.create(${data.valueText})` };
   }
 
   if (methodName === 'createMany') {
@@ -554,7 +584,11 @@ function buildReplacement(
 
   if (methodName === 'update' || methodName === 'updateMany') {
     for (const key of options.keys()) {
-      if (key !== 'where' && key !== 'data') {
+      const allowed =
+        methodName === 'update'
+          ? key === 'where' || key === 'data' || key === 'select' || key === 'include'
+          : key === 'where' || key === 'data';
+      if (!allowed) {
         return { skipReason: `Option "${key}" in "${methodName}" requires manual review` };
       }
     }
@@ -574,15 +608,21 @@ function buildReplacement(
       if ('skipReason' in res) return res;
       whereChain = res.chains.join('');
     }
+    const proj = buildProjectionChains(options);
+    if ('skipReason' in proj) return proj;
     const targetMethod = methodName === 'update' ? 'update' : 'updateAndCount';
     return {
-      replacement: `${base}${whereChain}.${targetMethod}(${data.valueText})`,
+      replacement: `${base}${whereChain}${proj.chains.join('')}.${targetMethod}(${data.valueText})`,
     };
   }
 
   if (methodName === 'delete' || methodName === 'deleteMany') {
     for (const key of options.keys()) {
-      if (key !== 'where') {
+      const allowed =
+        methodName === 'delete'
+          ? key === 'where' || key === 'select' || key === 'include'
+          : key === 'where';
+      if (!allowed) {
         return { skipReason: `Option "${key}" in "${methodName}" requires manual review` };
       }
     }
@@ -596,8 +636,10 @@ function buildReplacement(
       if ('skipReason' in res) return res;
       whereChain = res.chains.join('');
     }
+    const proj = buildProjectionChains(options);
+    if ('skipReason' in proj) return proj;
     const targetMethod = methodName === 'delete' ? 'delete' : 'deleteAndCount';
-    return { replacement: `${base}${whereChain}.${targetMethod}()` };
+    return { replacement: `${base}${whereChain}${proj.chains.join('')}.${targetMethod}()` };
   }
 
   if (methodName === 'count') {

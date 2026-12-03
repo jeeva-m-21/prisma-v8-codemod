@@ -19,3 +19,22 @@ jobs:
       - run: npm run typecheck
       - run: npm test
       - run: npm run build
+
+  prisma8-typecheck:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npm run build
+      - name: Install Prisma 8 RC and verify transformed output compiles
+        run: |
+          mkdir -p /tmp/prisma8-typecheck
+          cd /tmp/prisma8-typecheck
+          npm init -y >/dev/null
+          npm install --no-audit --no-fund @prisma/orm-postgres@latest typescript
+          cd "$GITHUB_WORKSPACE"
+          node scripts/verify-prisma8-types.mjs /tmp/prisma8-typecheck

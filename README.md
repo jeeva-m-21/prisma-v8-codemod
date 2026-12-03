@@ -88,6 +88,25 @@ console.log(result.code);
 console.log(result.manualReview);
 ```
 
+## Real-World Benchmark
+
+Dry-run results across 7 open-source Prisma TypeScript codebases (excluding lifecycle calls like `prisma.$disconnect()`):
+
+| Repository | Client Flag | Auto-Rewritten | Manual Review | Coverage |
+|---|---|---:|---:|---:|
+| `prisma/prisma-examples` (`orm/elysia`) | `prisma` | 8 | 0 | 100% |
+| `VaibhavArora314/nextjs-starter` | `prisma` | 4 | 0 | 100% |
+| `prisma/prisma-examples` (`orm/express`) | `prisma` | 12 | 1 | 92% |
+| `prisma/prisma-examples` (`orm/fastify`) | `prisma` | 12 | 1 | 92% |
+| `prisma/prisma-examples` (`orm/hapi`) | `prisma` | 11 | 2 | 85% |
+| `YounesseElkars/Express-Prisma-TypeScript` | `--client db` | 14 | 4 | 78% |
+| `7codeRO/nest-prisma-rest-api-boilerplate` | `--client this.prisma` | 3 | 8 | 27% |
+| **Total** | | **64** | **16** | **80%** |
+
+Remaining manual-review items are intentionally conservative: spread `where` objects (`...or`), dynamic `where` variables, nested `select` relations, and `cursor` pagination.
+
+Transformed output is also type-checked in CI (`scripts/verify-prisma8-types.mjs`) against `@prisma/orm-postgres` (`tsc --noEmit`).
+
 ## AI Agent Integration
 
 This package ships a [`SKILL.md`](./SKILL.md) file for coding agents to run `prisma-v8-codemod` and resolve `Manual Review Needed` items systematically.

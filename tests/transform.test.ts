@@ -210,4 +210,25 @@ describe('transformSource', () => {
     expect(res.manualReview[10]?.reason).toContain('Dynamic expression in "where.createdAt"');
     expect(res.manualReview[11]?.reason).toContain('Dynamic "contains" value');
   });
+
+  it('supports primitive conversions in where and select/include on write queries', () => {
+    const input = [
+      'const a = await prisma.post.findUnique({ where: { id: Number(id) }, select: { published: true } });',
+      'const b = await prisma.user.create({ data: { email, name }, select: { id: true, email: true } });',
+      'const c = await prisma.user.update({ where: { id: String(userId) }, data: { name }, include: { posts: true } });',
+      'const d = await prisma.post.delete({ where: { id: parseInt(rawId, 10) }, select: { id: true } });',
+    ].join('\n');
+
+    const res = transformSource(input, { filePath: 'src/routes/posts.ts' });
+    expect(res.manualReview).toEqual([]);
+    expect(res.transformedCount).toBe(4);
+    expect(res.code).toBe(
+      [
+        'const a = await db.orm.public.Post.whereUnique({ id: Number(id) }).select("published").first();',
+        'const b = await db.orm.public.User.select("id", "email").create({ email, name });',
+        'const c = await db.orm.public.User.where({ id: String(userId) }).include("posts").update({ name });',
+        'const d = await db.orm.public.Post.where({ id: parseInt(rawId, 10) }).select("id").delete();',
+      ].join('\n'),
+    );
+  });
 });
