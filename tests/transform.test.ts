@@ -149,11 +149,37 @@ describe('transformSource', () => {
     expect(res.code).toContain(`db.orm.public.User.all();`);
   });
 
+  it('transforms where comparison, array, and string pattern operators into callbacks', () => {
+    const input = [
+      `await prisma.user.findMany({ where: { age: { gt: 18 } } });`,
+      `await prisma.user.findMany({ where: { role: "admin", age: { gte: 21, lte: 65 } } });`,
+      `await prisma.user.findMany({ where: { email: { in: ["a@b.com", "c@d.com"] } } });`,
+      `await prisma.user.findMany({ where: { name: { contains: "ali" } } });`,
+      `await prisma.user.findMany({ where: { name: { startsWith: "Ali", mode: "insensitive" } } });`,
+      `await prisma.user.count({ where: { email: { endsWith: "@prisma.io" } } });`,
+    ].join('\n');
+
+    const res = transformSource(input);
+    expect(res.changed).toBe(true);
+    expect(res.transformedCount).toBe(6);
+    expect(res.manualReview).toEqual([]);
+    expect(res.code).toBe(
+      [
+        `await db.orm.public.User.where((u) => u.age.gt(18)).all();`,
+        `await db.orm.public.User.where({ role: "admin" }).where((u) => u.age.gte(21)).where((u) => u.age.lte(65)).all();`,
+        `await db.orm.public.User.where((u) => u.email.in(["a@b.com", "c@d.com"])).all();`,
+        `await db.orm.public.User.where((u) => u.name.like("%ali%")).all();`,
+        `await db.orm.public.User.where((u) => u.name.ilike("Ali%")).all();`,
+        `await db.orm.public.User.where((u) => u.email.like("%@prisma.io")).aggregate((agg) => ({ total: agg.count() })).then((r) => r.total);`,
+      ].join('\n'),
+    );
+  });
+
   it('skips unsafe or unsupported calls and records manualReview items', () => {
     const input = [
       `await prisma.user.findMany({ ...opts });`,
       `await prisma.user.findMany(queryOpts);`,
-      `await prisma.user.findMany({ where: { age: { gt: 18 } } });`,
+      `await prisma.user.findMany({ where: { OR: [{ role: "admin" }, { active: true }] } });`,
       `await prisma.user.findMany({ select: { posts: { select: { id: true } } } });`,
       `await prisma.user.findMany({ include: { posts: { where: { published: true } } } });`,
       `await prisma.user.findMany({ orderBy: [{ createdAt: "desc" }] });`,
@@ -162,6 +188,7 @@ describe('transformSource', () => {
       `await prisma.$transaction([prisma.user.findMany(), prisma.user.count()]);`,
       `await prisma.user.findMany({ where });`,
       `await prisma.user.findMany({ where: { createdAt: where.createdAt } });`,
+      `await prisma.user.findMany({ where: { name: { contains: search } } });`,
       `await otherClient.user.findMany();`,
     ].join('\n');
 
@@ -169,10 +196,10 @@ describe('transformSource', () => {
     expect(res.changed).toBe(false);
     expect(res.transformedCount).toBe(0);
     expect(res.code).toBe(input);
-    expect(res.manualReview.map((m) => m.line)).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]);
+    expect(res.manualReview.map((m) => m.line)).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]);
     expect(res.manualReview[0]?.reason).toContain('Spread property');
     expect(res.manualReview[1]?.reason).toContain('Non-literal');
-    expect(res.manualReview[2]?.reason).toContain('Filter operators');
+    expect(res.manualReview[2]?.reason).toContain('Logical operator "OR"');
     expect(res.manualReview[3]?.reason).toContain('Nested or non-boolean "select"');
     expect(res.manualReview[4]?.reason).toContain('Nested or non-boolean "include"');
     expect(res.manualReview[5]?.reason).toContain('Non-literal "orderBy"');
@@ -181,5 +208,6 @@ describe('transformSource', () => {
     expect(res.manualReview[8]?.reason).toContain('Non-callback "$transaction"');
     expect(res.manualReview[9]?.reason).toContain('Non-literal "where"');
     expect(res.manualReview[10]?.reason).toContain('Dynamic expression in "where.createdAt"');
+    expect(res.manualReview[11]?.reason).toContain('Dynamic "contains" value');
   });
 });

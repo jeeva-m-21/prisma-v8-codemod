@@ -53,6 +53,8 @@ npx prisma-v8-codemod src/routes/users.ts --write
 | `prisma.user.deleteMany({ where })` | `db.orm.public.User.where(...).deleteAndCount()` |
 | `prisma.user.count({ where })` | `db.orm.public.User.where(...).aggregate((agg) => ({ total: agg.count() })).then((r) => r.total)` |
 | `prisma.user.upsert({ where, create, update })` | `db.orm.public.User.upsert({ conflictOn: ..., create, update })` |
+| `prisma.user.findMany({ where: { age: { gt: 18 } } })` | `db.orm.public.User.where((u) => u.age.gt(18)).all()` |
+| `prisma.user.findMany({ where: { name: { contains: "ali", mode: "insensitive" } } })` | `db.orm.public.User.where((u) => u.name.ilike("%ali%")).all()` |
 | `prisma.user.findMany({ orderBy: { email: "asc" }, distinct: ["email"] })` | `db.orm.public.User.orderBy((u) => u.email.asc()).distinctOn((u) => [u.email]).all()` |
 | `prisma.$transaction(async (tx) => tx.user.create({ data }))` | `db.transaction(async (tx) => tx.orm.public.User.create(data))` |
 
@@ -62,7 +64,7 @@ npx prisma-v8-codemod src/routes/users.ts --write
 
 Any call that cannot be unambiguously rewritten is left untouched and reported with `file:line:column`:
 
-- `where` clauses containing filter operators (`{ age: { gt: 18 } }`, `AND`, `OR`, `NOT`, etc.)
+- `where` clauses with `AND`/`OR`/`NOT`, relation filters (`some`/`every`/`none`), dynamic variables (`{ where }`), or dynamic/wildcard `contains`/`startsWith`/`endsWith`
 - Nested `select` / `include` filters or multi-key `orderBy` objects
 - `distinct` without a matching leading `orderBy`
 - Spread or non-literal query option arguments (`findMany({ ...opts })`, `findMany(opts)`)

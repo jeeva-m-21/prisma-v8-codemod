@@ -136,43 +136,171 @@ function extractObjectOptions(
   return { options };
 }
 
-function hasWhereOperators(expr: Node): string | null {
-  if (!Node.isObjectLiteralExpression(expr)) {
-    return `Non-literal "where" expression may contain filter operators and requires manual review`;
+const SIMPLE_COMPARISON_OPS = new Set(['gt', 'gte', 'lt', 'lte', 'in']);
+const STRING_PATTERN_OPS = new Set(['contains', 'startsWith', 'endsWith']);
+
+function buildFieldOperatorChains(
+  field: string,
+  opObj: ObjectLiteralExpression,
+  paramName: string,
+): { chains: string[] } | { skipReason: string } {
+  const props = opObj.getProperties();
+  if (props.length === 0) {
+    return { skipReason: `Empty filter object in "where.${field}" requires manual review` };
   }
+
+  let modeValue: 'insensitive' | 'default' | undefined;
+  const entries: Array<{ key: string; init: Node }> = [];
+
+  for (const prop of props) {
+    if (Node.isSpreadAssignment(prop) || !Node.isPropertyAssignment(prop)) {
+      return { skipReason: `Complex filter syntax in "where.${field}" requires manual review` };
+    }
+    if (Node.isComputedPropertyName(prop.getNameNode())) {
+      return { skipReason: `Computed filter key in "where.${field}" requires manual review` };
+    }
+    const key = prop.getName();
+    const init = prop.getInitializer();
+    if (!init) {
+      return { skipReason: `Missing value for "${field}.${key}"` };
+    }
+    if (key === 'mode') {
+      if (!Node.isStringLiteral(init)) {
+        return { skipReason: `Dynamic "mode" in "where.${field}" requires manual review` };
+      }
+      const val = init.getLiteralValue();
+      if (val !== 'insensitive' && val !== 'default') {
+        return { skipReason: `Unsupported "mode" "${val}" in "where.${field}"` };
+      }
+      modeValue = val;
+      continue;
+    }
+    entries.push({ key, init });
+  }
+
+  if (entries.length === 0) {
+    return { skipReason: `Filter "mode" without string operator in "where.${field}" requires manual review` };
+  }
+
+  const chains: string[] = [];
+  for (const { key, init } of entries) {
+    if (SIMPLE_COMPARISON_OPS.has(key)) {
+      if (modeValue) {
+        return { skipReason: `"mode" is not valid with "${key}" in "where.${field}"` };
+      }
+      chains.push(`.where((${paramName}) => ${paramName}.${field}.${key}(${init.getText()}))`);
+      continue;
+    }
+
+    if (STRING_PATTERN_OPS.has(key)) {
+      if (!Node.isStringLiteral(init)) {
+        return {
+          skipReason: `Dynamic "${key}" value in "where.${field}" requires manual review (LIKE wildcards cannot be statically escaped)`,
+        };
+      }
+      const raw = init.getLiteralValue();
+      if (raw.includes('%') || raw.includes('_')) {
+        return {
+          skipReason: `String "${key}" in "where.${field}" contains SQL wildcard characters (% or _) and requires manual review`,
+        };
+      }
+      const likeMethod = modeValue === 'insensitive' ? 'ilike' : 'like';
+      const pattern =
+        key === 'contains' ? `%${raw}%` : key === 'startsWith' ? `${raw}%` : `%${raw}`;
+      chains.push(
+        `.where((${paramName}) => ${paramName}.${field}.${likeMethod}(${JSON.stringify(pattern)}))`,
+      );
+      continue;
+    }
+
+    return {
+      skipReason: `Unsupported filter operator "${key}" in "where.${field}" requires manual review`,
+    };
+  }
+
+  return { chains };
+}
+
+function buildWhereChains(
+  expr: Node,
+  paramName: string,
+  allowOperators: boolean,
+): { chains: string[] } | { skipReason: string } {
+  if (!Node.isObjectLiteralExpression(expr)) {
+    return {
+      skipReason: `Non-literal "where" expression may contain filter operators and requires manual review`,
+    };
+  }
+
+  const eqFields: string[] = [];
+  const opChains: string[] = [];
+
   for (const prop of expr.getProperties()) {
     if (Node.isSpreadAssignment(prop)) {
-      return `Spread property in "where" may contain filter operators and requires manual review`;
+      return {
+        skipReason: `Spread property in "where" may contain filter operators and requires manual review`,
+      };
     }
-    if (Node.isShorthandPropertyAssignment(prop)) continue;
+    if (Node.isShorthandPropertyAssignment(prop)) {
+      eqFields.push(prop.getName());
+      continue;
+    }
     if (Node.isPropertyAssignment(prop)) {
       const nameNode = prop.getNameNode();
       if (Node.isComputedPropertyName(nameNode)) {
-        return `Computed property in "where" requires manual review`;
+        return { skipReason: `Computed property in "where" requires manual review` };
       }
       const name = prop.getName();
       if (name === 'AND' || name === 'OR' || name === 'NOT') {
-        return `Logical operator "${name}" in "where" requires callback syntax in Prisma 8`;
+        return {
+          skipReason: `Logical operator "${name}" in "where" requires callback syntax in Prisma 8`,
+        };
       }
       const init = prop.getInitializer();
       if (!init) {
-        return `Missing initializer in "where" requires manual review`;
+        return { skipReason: `Missing initializer in "where" requires manual review` };
       }
-      if (Node.isObjectLiteralExpression(init) || Node.isArrayLiteralExpression(init)) {
-        return `Filter operators (e.g. gt, in, contains, AND/OR) in "where" require callback syntax in Prisma 8`;
+      if (Node.isObjectLiteralExpression(init)) {
+        if (!allowOperators) {
+          return {
+            skipReason: `Filter operators in "where.${name}" are not supported in unique lookups`,
+          };
+        }
+        const res = buildFieldOperatorChains(name, init, paramName);
+        if ('skipReason' in res) return res;
+        opChains.push(...res.chains);
+        continue;
+      }
+      if (Node.isArrayLiteralExpression(init)) {
+        return {
+          skipReason: `Array filter in "where.${name}" requires manual review`,
+        };
       }
       if (
         Node.isPropertyAccessExpression(init) ||
         Node.isElementAccessExpression(init) ||
         Node.isCallExpression(init)
       ) {
-        return `Dynamic expression in "where.${name}" may hold filter operators and requires manual review`;
+        return {
+          skipReason: `Dynamic expression in "where.${name}" may hold filter operators and requires manual review`,
+        };
       }
+      eqFields.push(`${name}: ${init.getText()}`);
       continue;
     }
-    return `Unsupported syntax in "where" requires manual review`;
+    return { skipReason: `Unsupported syntax in "where" requires manual review` };
   }
-  return null;
+
+  const chains: string[] = [];
+  if (eqFields.length > 0) {
+    const method = allowOperators ? 'where' : 'whereUnique';
+    chains.push(`.${method}({ ${eqFields.join(', ')} })`);
+  } else if (!allowOperators) {
+    chains.push(`.whereUnique({})`);
+  }
+  chains.push(...opChains);
+
+  return { chains };
 }
 
 function isInsideFlaggedTransaction(node: Node, clientName: string): boolean {
@@ -352,9 +480,11 @@ function buildReplacement(
     }
 
     const whereOpt = options.get('where');
-    const whereReason = whereOpt ? hasWhereOperators(whereOpt.node) : null;
-    if (whereReason) {
-      return { skipReason: whereReason };
+    const whereChains: string[] = [];
+    if (whereOpt) {
+      const res = buildWhereChains(whereOpt.node, paramName, !isUnique);
+      if ('skipReason' in res) return res;
+      whereChains.push(...res.chains);
     }
 
     const parts: string[] = [base];
@@ -365,7 +495,7 @@ function buildReplacement(
       if (!opt) continue;
 
       if (key === 'where') {
-        parts.push(isUnique ? `.whereUnique(${opt.valueText})` : `.where(${opt.valueText})`);
+        parts.push(...whereChains);
       } else if (key === 'select' || key === 'include') {
         const res = extractSimpleTrueFields(opt.node, key);
         if ('skipReason' in res) return res;
@@ -438,12 +568,13 @@ function buildReplacement(
             : `Method "updateMany" requires "data"`,
       };
     }
-    const whereReason = where ? hasWhereOperators(where.node) : null;
-    if (whereReason) {
-      return { skipReason: whereReason };
+    let whereChain = '';
+    if (where) {
+      const res = buildWhereChains(where.node, paramName, true);
+      if ('skipReason' in res) return res;
+      whereChain = res.chains.join('');
     }
     const targetMethod = methodName === 'update' ? 'update' : 'updateAndCount';
-    const whereChain = where ? `.where(${where.valueText})` : '';
     return {
       replacement: `${base}${whereChain}.${targetMethod}(${data.valueText})`,
     };
@@ -459,12 +590,13 @@ function buildReplacement(
     if (methodName === 'delete' && !where) {
       return { skipReason: `Method "delete" requires "where"` };
     }
-    const whereReason = where ? hasWhereOperators(where.node) : null;
-    if (whereReason) {
-      return { skipReason: whereReason };
+    let whereChain = '';
+    if (where) {
+      const res = buildWhereChains(where.node, paramName, true);
+      if ('skipReason' in res) return res;
+      whereChain = res.chains.join('');
     }
     const targetMethod = methodName === 'delete' ? 'delete' : 'deleteAndCount';
-    const whereChain = where ? `.where(${where.valueText})` : '';
     return { replacement: `${base}${whereChain}.${targetMethod}()` };
   }
 
@@ -475,11 +607,12 @@ function buildReplacement(
       }
     }
     const where = options.get('where');
-    const whereReason = where ? hasWhereOperators(where.node) : null;
-    if (whereReason) {
-      return { skipReason: whereReason };
+    let whereChain = '';
+    if (where) {
+      const res = buildWhereChains(where.node, paramName, true);
+      if ('skipReason' in res) return res;
+      whereChain = res.chains.join('');
     }
-    const whereChain = where ? `.where(${where.valueText})` : '';
     return {
       replacement: `${base}${whereChain}.aggregate((agg) => ({ total: agg.count() })).then((r) => r.total)`,
     };
@@ -497,9 +630,9 @@ function buildReplacement(
     if (!where || !create || !update) {
       return { skipReason: `Method "upsert" requires "where", "create", and "update"` };
     }
-    const upsertWhereReason = hasWhereOperators(where.node);
-    if (upsertWhereReason) {
-      return { skipReason: upsertWhereReason };
+    const upsertWhereRes = buildWhereChains(where.node, paramName, false);
+    if ('skipReason' in upsertWhereRes) {
+      return { skipReason: upsertWhereRes.skipReason };
     }
     return {
       replacement: `${base}.upsert({ conflictOn: ${where.valueText}, ${formatObjectField('create', create)}, ${formatObjectField('update', update)} })`,
