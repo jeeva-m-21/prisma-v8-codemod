@@ -33,7 +33,7 @@
     }
   },
   "bin": {
-    "prisma-v8-codemod": "./dist/cli.js"
+    "prisma-v8-codemod": "dist/cli.js"
   },
   "files": [
     "dist",
