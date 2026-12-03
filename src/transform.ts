@@ -36,12 +36,12 @@ export interface TransformResult {
 }
 
 interface ExtractedOption {
+  node: Node;
   valueText: string;
   isShorthand: boolean;
 }
 
 const CLIENT_SPECIAL_METHODS = new Set([
-  '$transaction',
   '$queryRaw',
   '$executeRaw',
   '$queryRawUnsafe',
@@ -53,19 +53,39 @@ const CLIENT_SPECIAL_METHODS = new Set([
   '$extends',
 ]);
 
-const READ_METHODS = new Set(['findMany', 'findFirst', 'findUnique']);
+const READ_METHODS = new Set([
+  'findMany',
+  'findFirst',
+  'findFirstOrThrow',
+  'findUnique',
+  'findUniqueOrThrow',
+]);
+
 const SUPPORTED_MODEL_METHODS = new Set([
   'findMany',
   'findFirst',
+  'findFirstOrThrow',
   'findUnique',
+  'findUniqueOrThrow',
   'create',
+  'createMany',
   'update',
+  'updateMany',
   'delete',
+  'deleteMany',
   'count',
   'upsert',
 ]);
 
-const READ_OPTION_ORDER = ['where', 'select', 'include', 'orderBy', 'take', 'skip'] as const;
+const READ_OPTION_ORDER = [
+  'where',
+  'select',
+  'include',
+  'orderBy',
+  'distinct',
+  'take',
+  'skip',
+] as const;
 
 function normalizeExprText(text: string): string {
   return text.replace(/\s+/g, '');
@@ -74,6 +94,13 @@ function normalizeExprText(text: string): string {
 function getSnippet(node: Node): string {
   const raw = node.getText().replace(/\s+/g, ' ').trim();
   return raw.length > 90 ? `${raw.slice(0, 87)}...` : raw;
+}
+
+function getDbRoot(ormName: string): string {
+  if (ormName.endsWith('.orm')) {
+    return ormName.slice(0, -4) || 'db';
+  }
+  return 'db';
 }
 
 function extractObjectOptions(
@@ -87,7 +114,7 @@ function extractObjectOptions(
     }
     if (Node.isShorthandPropertyAssignment(prop)) {
       const name = prop.getName();
-      options.set(name, { valueText: name, isShorthand: true });
+      options.set(name, { node: prop.getNameNode(), valueText: name, isShorthand: true });
       continue;
     }
     if (Node.isPropertyAssignment(prop)) {
@@ -100,7 +127,7 @@ function extractObjectOptions(
       if (!initializer) {
         return { error: `Missing initializer for option "${name}"` };
       }
-      options.set(name, { valueText: initializer.getText(), isShorthand: false });
+      options.set(name, { node: initializer, valueText: initializer.getText(), isShorthand: false });
       continue;
     }
     return { error: 'Unsupported property syntax in query options' };
@@ -109,12 +136,137 @@ function extractObjectOptions(
   return { options };
 }
 
+function hasWhereOperators(expr: Node): boolean {
+  if (!Node.isObjectLiteralExpression(expr)) {
+    return false;
+  }
+  for (const prop of expr.getProperties()) {
+    if (Node.isSpreadAssignment(prop)) return true;
+    if (Node.isShorthandPropertyAssignment(prop)) continue;
+    if (Node.isPropertyAssignment(prop)) {
+      const nameNode = prop.getNameNode();
+      if (Node.isComputedPropertyName(nameNode)) return true;
+      const name = prop.getName();
+      if (name === 'AND' || name === 'OR' || name === 'NOT') return true;
+      const init = prop.getInitializer();
+      if (!init) return true;
+      if (Node.isObjectLiteralExpression(init) || Node.isArrayLiteralExpression(init)) {
+        return true;
+      }
+      continue;
+    }
+    return true;
+  }
+  return false;
+}
+
+function extractSimpleTrueFields(
+  expr: Node,
+  optionName: 'select' | 'include',
+): { fields: string[] } | { skipReason: string } {
+  if (!Node.isObjectLiteralExpression(expr)) {
+    return { skipReason: `Non-literal "${optionName}" option requires manual review` };
+  }
+
+  const fields: string[] = [];
+  for (const prop of expr.getProperties()) {
+    if (Node.isSpreadAssignment(prop) || !Node.isPropertyAssignment(prop)) {
+      return { skipReason: `Complex "${optionName}" property requires manual review` };
+    }
+    const nameNode = prop.getNameNode();
+    if (Node.isComputedPropertyName(nameNode)) {
+      return { skipReason: `Computed property in "${optionName}" requires manual review` };
+    }
+    const init = prop.getInitializer();
+    if (!init || !Node.isTrueLiteral(init)) {
+      return {
+        skipReason: `Nested or non-boolean "${optionName}" field "${prop.getName()}" requires manual review`,
+      };
+    }
+    fields.push(JSON.stringify(prop.getName()));
+  }
+
+  if (fields.length === 0) {
+    return { skipReason: `Empty "${optionName}" object requires manual review` };
+  }
+
+  return { fields };
+}
+
+function extractSingleOrderBy(
+  expr: Node,
+  paramName: string,
+): { field: string; callText: string } | { skipReason: string } {
+  if (!Node.isObjectLiteralExpression(expr)) {
+    return { skipReason: `Non-literal "orderBy" option requires manual review` };
+  }
+
+  const props = expr.getProperties();
+  if (props.length !== 1) {
+    return { skipReason: `Multi-key or empty "orderBy" requires manual review` };
+  }
+
+  const prop = props[0]!;
+  if (!Node.isPropertyAssignment(prop) || Node.isComputedPropertyName(prop.getNameNode())) {
+    return { skipReason: `Unsupported "orderBy" syntax requires manual review` };
+  }
+
+  const field = prop.getName();
+  const init = prop.getInitializer();
+  if (!init || !Node.isStringLiteral(init)) {
+    return { skipReason: `Nested or dynamic "orderBy" for "${field}" requires manual review` };
+  }
+
+  const dir = init.getLiteralValue();
+  if (dir !== 'asc' && dir !== 'desc') {
+    return { skipReason: `Unsupported "orderBy" direction "${dir}" requires manual review` };
+  }
+
+  return {
+    field,
+    callText: `.orderBy((${paramName}) => ${paramName}.${field}.${dir}())`,
+  };
+}
+
+function extractDistinctFields(
+  expr: Node,
+  paramName: string,
+  orderByField?: string,
+): { callText: string } | { skipReason: string } {
+  if (!Node.isArrayLiteralExpression(expr)) {
+    return { skipReason: `Non-array "distinct" option requires manual review` };
+  }
+
+  const elements = expr.getElements();
+  if (elements.length === 0) {
+    return { skipReason: `Empty "distinct" array requires manual review` };
+  }
+
+  const fieldNames: string[] = [];
+  for (const el of elements) {
+    if (!Node.isStringLiteral(el)) {
+      return { skipReason: `Dynamic "distinct" element requires manual review` };
+    }
+    fieldNames.push(el.getLiteralValue());
+  }
+
+  if (!orderByField || orderByField !== fieldNames[0]) {
+    return {
+      skipReason: `Prisma 8 "distinctOn" requires a matching leading "orderBy" on "${fieldNames[0]}"`,
+    };
+  }
+
+  const members = fieldNames.map((f) => `${paramName}.${f}`);
+  return { callText: `.distinctOn((${paramName}) => [${members.join(', ')}])` };
+}
+
 function formatObjectField(key: string, opt: ExtractedOption): string {
   return opt.isShorthand && opt.valueText === key ? key : `${key}: ${opt.valueText}`;
 }
 
 function buildReplacement(
   base: string,
+  modelName: string,
   methodName: string,
   args: Node[],
 ): { replacement: string } | { skipReason: string } {
@@ -125,7 +277,11 @@ function buildReplacement(
   if (args.length === 0) {
     if (methodName === 'findMany') return { replacement: `${base}.all()` };
     if (methodName === 'findFirst') return { replacement: `${base}.first()` };
-    if (methodName === 'count') return { replacement: `${base}.count()` };
+    if (methodName === 'findFirstOrThrow') return { replacement: `${base}.firstOrThrow()` };
+    if (methodName === 'count') {
+      return { replacement: `${base}.aggregate((agg) => ({ total: agg.count() }))` };
+    }
+    if (methodName === 'deleteMany') return { replacement: `${base}.deleteAndCount()` };
     return { skipReason: `Method "${methodName}" called without arguments requires manual review` };
   }
 
@@ -139,6 +295,7 @@ function buildReplacement(
     return { skipReason: extracted.error };
   }
   const { options } = extracted;
+  const paramName = modelName.charAt(0).toLowerCase() || 'm';
 
   if (READ_METHODS.has(methodName)) {
     const allowed = new Set<string>(READ_OPTION_ORDER);
@@ -148,22 +305,53 @@ function buildReplacement(
       }
     }
 
-    if (methodName === 'findUnique' && !options.has('where')) {
-      return { skipReason: `Method "findUnique" without "where" requires manual review` };
+    const isUnique = methodName === 'findUnique' || methodName === 'findUniqueOrThrow';
+    if (isUnique && !options.has('where')) {
+      return { skipReason: `Method "${methodName}" without "where" requires manual review` };
+    }
+
+    const whereOpt = options.get('where');
+    if (whereOpt && hasWhereOperators(whereOpt.node)) {
+      return {
+        skipReason: `Filter operators (e.g. gt, in, contains, AND/OR) in "where" require callback syntax in Prisma 8`,
+      };
     }
 
     const parts: string[] = [base];
+    let orderByField: string | undefined;
+
     for (const key of READ_OPTION_ORDER) {
       const opt = options.get(key);
       if (!opt) continue;
-      if (key === 'where' && methodName === 'findUnique') {
-        parts.push(`.whereUnique(${opt.valueText})`);
-      } else {
-        parts.push(`.${key}(${opt.valueText})`);
+
+      if (key === 'where') {
+        parts.push(isUnique ? `.whereUnique(${opt.valueText})` : `.where(${opt.valueText})`);
+      } else if (key === 'select' || key === 'include') {
+        const res = extractSimpleTrueFields(opt.node, key);
+        if ('skipReason' in res) return res;
+        parts.push(`.${key}(${res.fields.join(', ')})`);
+      } else if (key === 'orderBy') {
+        const res = extractSingleOrderBy(opt.node, paramName);
+        if ('skipReason' in res) return res;
+        orderByField = res.field;
+        parts.push(res.callText);
+      } else if (key === 'distinct') {
+        const res = extractDistinctFields(opt.node, paramName, orderByField);
+        if ('skipReason' in res) return res;
+        parts.push(res.callText);
+      } else if (key === 'take') {
+        parts.push(`.limit(${opt.valueText})`);
+      } else if (key === 'skip') {
+        parts.push(`.offset(${opt.valueText})`);
       }
     }
 
-    const terminal = methodName === 'findMany' ? '.all()' : '.first()';
+    let terminal = '.all()';
+    if (methodName === 'findFirst' || methodName === 'findUnique') {
+      terminal = '.first()';
+    } else if (methodName === 'findFirstOrThrow' || methodName === 'findUniqueOrThrow') {
+      terminal = '.firstOrThrow()';
+    }
     parts.push(terminal);
     return { replacement: parts.join('') };
   }
@@ -178,36 +366,68 @@ function buildReplacement(
     if (!data) {
       return { skipReason: `Method "create" without "data" requires manual review` };
     }
-    return { replacement: `${base}.create({ ${formatObjectField('data', data)} })` };
+    return { replacement: `${base}.create(${data.valueText})` };
   }
 
-  if (methodName === 'update') {
+  if (methodName === 'createMany') {
+    for (const key of options.keys()) {
+      if (key !== 'data') {
+        return { skipReason: `Option "${key}" in "createMany" requires manual review` };
+      }
+    }
+    const data = options.get('data');
+    if (!data) {
+      return { skipReason: `Method "createMany" without "data" requires manual review` };
+    }
+    return { replacement: `${base}.createAndCount(${data.valueText})` };
+  }
+
+  if (methodName === 'update' || methodName === 'updateMany') {
     for (const key of options.keys()) {
       if (key !== 'where' && key !== 'data') {
-        return { skipReason: `Option "${key}" in "update" requires manual review` };
+        return { skipReason: `Option "${key}" in "${methodName}" requires manual review` };
       }
     }
     const where = options.get('where');
     const data = options.get('data');
-    if (!where || !data) {
-      return { skipReason: `Method "update" requires both "where" and "data"` };
+    if (!data || (methodName === 'update' && !where)) {
+      return {
+        skipReason:
+          methodName === 'update'
+            ? `Method "update" requires both "where" and "data"`
+            : `Method "updateMany" requires "data"`,
+      };
     }
+    if (where && hasWhereOperators(where.node)) {
+      return {
+        skipReason: `Filter operators (e.g. gt, in, contains, AND/OR) in "where" require callback syntax in Prisma 8`,
+      };
+    }
+    const targetMethod = methodName === 'update' ? 'update' : 'updateAndCount';
+    const whereChain = where ? `.where(${where.valueText})` : '';
     return {
-      replacement: `${base}.where(${where.valueText}).update({ ${formatObjectField('data', data)} })`,
+      replacement: `${base}${whereChain}.${targetMethod}(${data.valueText})`,
     };
   }
 
-  if (methodName === 'delete') {
+  if (methodName === 'delete' || methodName === 'deleteMany') {
     for (const key of options.keys()) {
       if (key !== 'where') {
-        return { skipReason: `Option "${key}" in "delete" requires manual review` };
+        return { skipReason: `Option "${key}" in "${methodName}" requires manual review` };
       }
     }
     const where = options.get('where');
-    if (!where) {
+    if (methodName === 'delete' && !where) {
       return { skipReason: `Method "delete" requires "where"` };
     }
-    return { replacement: `${base}.where(${where.valueText}).delete()` };
+    if (where && hasWhereOperators(where.node)) {
+      return {
+        skipReason: `Filter operators (e.g. gt, in, contains, AND/OR) in "where" require callback syntax in Prisma 8`,
+      };
+    }
+    const targetMethod = methodName === 'delete' ? 'delete' : 'deleteAndCount';
+    const whereChain = where ? `.where(${where.valueText})` : '';
+    return { replacement: `${base}${whereChain}.${targetMethod}()` };
   }
 
   if (methodName === 'count') {
@@ -217,8 +437,14 @@ function buildReplacement(
       }
     }
     const where = options.get('where');
+    if (where && hasWhereOperators(where.node)) {
+      return {
+        skipReason: `Filter operators (e.g. gt, in, contains, AND/OR) in "where" require callback syntax in Prisma 8`,
+      };
+    }
+    const whereChain = where ? `.where(${where.valueText})` : '';
     return {
-      replacement: where ? `${base}.where(${where.valueText}).count()` : `${base}.count()`,
+      replacement: `${base}${whereChain}.aggregate((agg) => ({ total: agg.count() }))`,
     };
   }
 
@@ -234,6 +460,11 @@ function buildReplacement(
     if (!where || !create || !update) {
       return { skipReason: `Method "upsert" requires "where", "create", and "update"` };
     }
+    if (hasWhereOperators(where.node)) {
+      return {
+        skipReason: `Filter operators in "where" require manual review`,
+      };
+    }
     return {
       replacement: `${base}.upsert({ conflictOn: ${where.valueText}, ${formatObjectField('create', create)}, ${formatObjectField('update', update)} })`,
     };
@@ -242,24 +473,19 @@ function buildReplacement(
   return { skipReason: `Unsupported method "${methodName}"` };
 }
 
-/**
- * Transform a `ts-morph` SourceFile in-place from Prisma 7 to Prisma 8 queries.
- */
-export function transformSourceFile(
+function transformScopeCalls(
+  root: Node,
   sourceFile: SourceFile,
-  options: TransformOptions = {},
-): TransformResult {
-  const clientName = normalizeExprText(options.clientName ?? 'prisma');
-  const ormName = options.ormName ?? 'db.orm';
-  const defaultSchema = options.schemaName ?? 'public';
-  const models = options.models;
+  options: Required<Pick<TransformOptions, 'clientName' | 'ormName' | 'schemaName'>> & {
+    models?: Map<string, ModelSchemaInfo>;
+  },
+  manualReview: ManualReviewItem[],
+): number {
+  const clientName = normalizeExprText(options.clientName);
+  const { ormName, schemaName: defaultSchema, models } = options;
 
-  const manualReview: ManualReviewItem[] = [];
   let transformedCount = 0;
-
-  // Iterate in reverse source order (innermost/later nodes first) so AST edits
-  // do not invalidate earlier CallExpressions.
-  const calls = sourceFile.getDescendantsOfKind(SyntaxKind.CallExpression);
+  const calls = root.getDescendantsOfKind(SyntaxKind.CallExpression);
 
   for (let i = calls.length - 1; i >= 0; i--) {
     const call = calls[i];
@@ -272,7 +498,46 @@ export function transformSourceFile(
     const receiver = expr.getExpression();
     const receiverText = normalizeExprText(receiver.getText());
 
-    // Case 1: Client-level special method, e.g. prisma.$transaction(...)
+    // Case 1: $transaction
+    if (receiverText === clientName && methodName === '$transaction') {
+      const args = call.getArguments();
+      const firstArg = args[0];
+      if (
+        args.length === 1 &&
+        firstArg &&
+        (Node.isArrowFunction(firstArg) || Node.isFunctionExpression(firstArg))
+      ) {
+        const txParam = firstArg.getParameters()[0]?.getName();
+        if (txParam) {
+          transformedCount += transformScopeCalls(
+            firstArg.getBody(),
+            sourceFile,
+            {
+              clientName: txParam,
+              ormName: `${txParam}.orm`,
+              schemaName: defaultSchema,
+              models,
+            },
+            manualReview,
+          );
+          expr.replaceWithText(`${getDbRoot(ormName)}.transaction`);
+          transformedCount += 1;
+          continue;
+        }
+      }
+
+      const { line, column } = sourceFile.getLineAndColumnAtPos(call.getStart());
+      manualReview.push({
+        filePath: sourceFile.getFilePath(),
+        line,
+        column,
+        reason: `Non-callback "$transaction" requires manual migration to db.transaction(async (tx) => ...)`,
+        snippet: getSnippet(call),
+      });
+      continue;
+    }
+
+    // Case 2: Other client-level special methods
     if (receiverText === clientName && CLIENT_SPECIAL_METHODS.has(methodName)) {
       const { line, column } = sourceFile.getLineAndColumnAtPos(call.getStart());
       manualReview.push({
@@ -285,7 +550,7 @@ export function transformSourceFile(
       continue;
     }
 
-    // Case 2: Model-level method, e.g. prisma.user.findMany(...)
+    // Case 3: Model-level method, e.g. prisma.user.findMany(...)
     if (!Node.isPropertyAccessExpression(receiver)) continue;
     const modelAccess: PropertyAccessExpression = receiver;
     const clientExpr = modelAccess.getExpression();
@@ -310,7 +575,7 @@ export function transformSourceFile(
     const schema = modelInfo?.schema ?? defaultSchema;
     const base = `${ormName}.${schema}.${modelName}`;
 
-    const result = buildReplacement(base, methodName, call.getArguments());
+    const result = buildReplacement(base, modelName, methodName, call.getArguments());
     if ('skipReason' in result) {
       manualReview.push({
         filePath: sourceFile.getFilePath(),
@@ -326,7 +591,30 @@ export function transformSourceFile(
     transformedCount += 1;
   }
 
-  manualReview.reverse();
+  return transformedCount;
+}
+
+/**
+ * Transform a `ts-morph` SourceFile in-place from Prisma 7 to Prisma 8 queries.
+ */
+export function transformSourceFile(
+  sourceFile: SourceFile,
+  options: TransformOptions = {},
+): TransformResult {
+  const manualReview: ManualReviewItem[] = [];
+  const transformedCount = transformScopeCalls(
+    sourceFile,
+    sourceFile,
+    {
+      clientName: options.clientName ?? 'prisma',
+      ormName: options.ormName ?? 'db.orm',
+      schemaName: options.schemaName ?? 'public',
+      models: options.models,
+    },
+    manualReview,
+  );
+
+  manualReview.sort((a, b) => a.line - b.line || a.column - b.column);
 
   return {
     code: sourceFile.getFullText(),

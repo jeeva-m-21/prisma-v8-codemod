@@ -126,16 +126,34 @@ function printLineDiff(filePath: string, before: string, after: string): void {
   console.log(`\n--- ${rel} (before)`);
   console.log(`+++ ${rel} (after)`);
 
-  const beforeLines = before.split('\n');
-  const afterLines = after.split('\n');
-  const maxLines = Math.max(beforeLines.length, afterLines.length);
+  const a = before.split('\n');
+  const b = after.split('\n');
+  const m = a.length;
+  const n = b.length;
 
-  for (let i = 0; i < maxLines; i++) {
-    const oldLine = beforeLines[i];
-    const newLine = afterLines[i];
-    if (oldLine !== newLine) {
-      if (oldLine !== undefined) console.log(`- L${i + 1}: ${oldLine}`);
-      if (newLine !== undefined) console.log(`+ L${i + 1}: ${newLine}`);
+  // LCS table for clean line-by-line diff without shifting subsequent line numbers
+  const dp: number[][] = Array.from({ length: m + 1 }, () => Array<number>(n + 1).fill(0));
+  for (let i = m - 1; i >= 0; i--) {
+    for (let j = n - 1; j >= 0; j--) {
+      dp[i]![j] =
+        a[i] === b[j]
+          ? 1 + dp[i + 1]![j + 1]!
+          : Math.max(dp[i + 1]![j]!, dp[i]![j + 1]!);
+    }
+  }
+
+  let i = 0;
+  let j = 0;
+  while (i < m || j < n) {
+    if (i < m && j < n && a[i] === b[j]) {
+      i++;
+      j++;
+    } else if (j < n && (i === m || dp[i]![j + 1]! >= dp[i + 1]![j]!)) {
+      console.log(`+ L${j + 1}: ${b[j]}`);
+      j++;
+    } else if (i < m) {
+      console.log(`- L${i + 1}: ${a[i]}`);
+      i++;
     }
   }
 }

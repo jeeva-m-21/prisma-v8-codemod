@@ -1,6 +1,6 @@
 {
   "name": "prisma-v8-codemod",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "AST-based TypeScript codemod to migrate Prisma 7 queries to Prisma 8's fluent ORM API",
   "keywords": [
     "prisma",
@@ -11,7 +11,16 @@
     "ast",
     "typescript"
   ],
+  "author": "jeeva-m-21",
   "license": "MIT",
+  "homepage": "https://github.com/jeeva-m-21/prisma-v8-codemod#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/jeeva-m-21/prisma-v8-codemod.git"
+  },
+  "bugs": {
+    "url": "https://github.com/jeeva-m-21/prisma-v8-codemod/issues"
+  },
   "type": "module",
   "main": "./dist/index.cjs",
   "module": "./dist/index.js",
@@ -29,7 +38,8 @@
   "files": [
     "dist",
     "README.md",
-    "LICENSE"
+    "LICENSE",
+    "SKILL.md"
   ],
   "scripts": {
     "build": "tsup",
@@ -38,7 +48,7 @@
     "test:watch": "vitest"
   },
   "engines": {
-    "node": ">=18.0.0"
+    "node": ">=20.0.0"
   },
   "dependencies": {
     "ts-morph": "^24.0.0"

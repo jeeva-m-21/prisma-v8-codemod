@@ -4,7 +4,11 @@ An AST-based TypeScript codemod (powered by `ts-morph`) that migrates Prisma 7 q
 
 ## Why
 
-Prisma 8 introduces a fluent query builder API (`db.orm.public.User.where(...).all()`). Upgrading a codebase means rewriting queries across routes and services. `prisma-v8-codemod` automates the mechanical rewrites safely using the TypeScript AST and flags non-trivial queries (`$transaction`, `$queryRaw`, spread arguments, unsupported options) in a **Manual Review Needed** report instead of mangling them.
+Prisma 8 introduces a fluent query builder API (`db.orm.public.User.where(...).all()`). Upgrading a codebase means rewriting queries across routes and services. `prisma-v8-codemod` automates the mechanical rewrites safely using the TypeScript AST and flags non-trivial queries (operator `where` filters, nested `select`/`include`, array `$transaction`, `$queryRaw`, spread arguments) in a **Manual Review Needed** report instead of emitting broken code.
+
+## Requirements
+
+- Node.js `>=20.0.0`
 
 ## Quick Start
 
@@ -36,23 +40,34 @@ npx prisma-v8-codemod src/routes/users.ts --write
 
 | Prisma 7 | Prisma 8 |
 | --- | --- |
-| `prisma.user.findMany({ where, select, include, orderBy, take, skip })` | `db.orm.public.User.where(...).select(...).include(...).orderBy(...).take(...).skip(...).all()` |
-| `prisma.user.findFirst({ where, ... })` | `db.orm.public.User.where(...).first()` |
-| `prisma.user.findUnique({ where, ... })` | `db.orm.public.User.whereUnique(...).first()` |
-| `prisma.user.create({ data })` | `db.orm.public.User.create({ data })` |
-| `prisma.user.update({ where, data })` | `db.orm.public.User.where(...).update({ data })` |
+| `prisma.user.findMany({ where, select: { id: true }, include: { posts: true }, orderBy: { createdAt: "desc" }, take: 10, skip: 20 })` | `db.orm.public.User.where(...).select("id").include("posts").orderBy((u) => u.createdAt.desc()).limit(10).offset(20).all()` |
+| `prisma.user.findFirst({ where })` | `db.orm.public.User.where(...).first()` |
+| `prisma.user.findFirstOrThrow({ where })` | `db.orm.public.User.where(...).firstOrThrow()` |
+| `prisma.user.findUnique({ where })` | `db.orm.public.User.whereUnique(...).first()` |
+| `prisma.user.findUniqueOrThrow({ where })` | `db.orm.public.User.whereUnique(...).firstOrThrow()` |
+| `prisma.user.create({ data })` | `db.orm.public.User.create(data)` |
+| `prisma.user.createMany({ data })` | `db.orm.public.User.createAndCount(data)` |
+| `prisma.user.update({ where, data })` | `db.orm.public.User.where(...).update(data)` |
+| `prisma.user.updateMany({ where, data })` | `db.orm.public.User.where(...).updateAndCount(data)` |
 | `prisma.user.delete({ where })` | `db.orm.public.User.where(...).delete()` |
-| `prisma.user.count({ where })` | `db.orm.public.User.where(...).count()` |
-| `prisma.user.upsert({ where, create, update })` | `db.orm.public.User.upsert({ conflictOn: ..., create: ..., update: ... })` |
+| `prisma.user.deleteMany({ where })` | `db.orm.public.User.where(...).deleteAndCount()` |
+| `prisma.user.count({ where })` | `db.orm.public.User.where(...).aggregate((agg) => ({ total: agg.count() }))` |
+| `prisma.user.upsert({ where, create, update })` | `db.orm.public.User.upsert({ conflictOn: ..., create, update })` |
+| `prisma.user.findMany({ orderBy: { email: "asc" }, distinct: ["email"] })` | `db.orm.public.User.orderBy((u) => u.email.asc()).distinctOn((u) => [u.email]).all()` |
+| `prisma.$transaction(async (tx) => tx.user.create({ data }))` | `db.transaction(async (tx) => tx.orm.public.User.create(data))` |
+
+> **Note:** `count` is rewritten to `.aggregate((agg) => ({ total: agg.count() }))`, which returns `{ total: number }` in Prisma 8 instead of a plain `number`.
 
 ## Safe Skips & Manual Review
 
 Any call that cannot be unambiguously rewritten is left untouched and reported with `file:line:column`:
 
+- `where` clauses containing filter operators (`{ age: { gt: 18 } }`, `AND`, `OR`, `NOT`, etc.)
+- Nested `select` / `include` filters or multi-key `orderBy` objects
+- `distinct` without a matching leading `orderBy`
 - Spread or non-literal query option arguments (`findMany({ ...opts })`, `findMany(opts)`)
-- Unsupported options (`cursor`, `distinct`, `select` on mutations, etc.)
-- Client-level methods (`$transaction`, `$queryRaw`, `$executeRaw`, etc.)
-- Unsupported model methods (`createMany`, `updateMany`, `aggregate`, `groupBy`, etc.)
+- Array `$transaction([...])` and raw SQL methods (`$queryRaw`, `$executeRaw`, etc.)
+- Unsupported model methods (`aggregate`, `groupBy`, etc.)
 
 ## Programmatic API
 
@@ -70,6 +85,10 @@ const result = transformSource(sourceCode, {
 console.log(result.code);
 console.log(result.manualReview);
 ```
+
+## AI Agent Integration
+
+This package ships a [`SKILL.md`](./SKILL.md) file for coding agents to run `prisma-v8-codemod` and resolve `Manual Review Needed` items systematically.
 
 ## License
 

@@ -10,7 +10,7 @@ describe('transformSource', () => {
     expect(res.manualReview).toEqual([]);
   });
 
-  it('transforms findMany with chained options in deterministic order', () => {
+  it('transforms findMany with chained options matching Prisma 8 API', () => {
     const input = `
       const users = await prisma.user.findMany({
         take: 10,
@@ -24,30 +24,41 @@ describe('transformSource', () => {
     const res = transformSource(input);
     expect(res.changed).toBe(true);
     expect(res.code).toContain(
-      `db.orm.public.User.where({ role: "admin" }).select({ id: true, email: true }).include({ posts: true }).orderBy({ createdAt: "desc" }).take(10).skip(20).all()`,
+      `db.orm.public.User.where({ role: "admin" }).select("id", "email").include("posts").orderBy((u) => u.createdAt.desc()).limit(10).offset(20).all()`,
     );
   });
 
-  it('transforms findFirst and shorthand properties', () => {
-    const res = transformSource(`const user = await prisma.user.findFirst({ where, take: 1 });`);
-    expect(res.code).toBe(`const user = await db.orm.public.User.where(where).take(1).first();`);
-  });
+  it('transforms findFirst, findFirstOrThrow, findUnique, and findUniqueOrThrow', () => {
+    const input = [
+      `const a = await prisma.user.findFirst({ where, take: 1 });`,
+      `const b = await prisma.user.findFirstOrThrow({ where: { active: true } });`,
+      `const c = await prisma.user.findUnique({ where: { id: userId }, select: { id: true } });`,
+      `const d = await prisma.user.findUniqueOrThrow({ where: { email } });`,
+    ].join('\n');
 
-  it('transforms findUnique using whereUnique', () => {
-    const res = transformSource(
-      `const user = await prisma.user.findUnique({ where: { id: userId }, select: { id: true } });`,
-    );
+    const res = transformSource(input);
+    expect(res.changed).toBe(true);
+    expect(res.transformedCount).toBe(4);
+    expect(res.manualReview).toEqual([]);
     expect(res.code).toBe(
-      `const user = await db.orm.public.User.whereUnique({ id: userId }).select({ id: true }).first();`,
+      [
+        `const a = await db.orm.public.User.where(where).limit(1).first();`,
+        `const b = await db.orm.public.User.where({ active: true }).firstOrThrow();`,
+        `const c = await db.orm.public.User.whereUnique({ id: userId }).select("id").first();`,
+        `const d = await db.orm.public.User.whereUnique({ email }).firstOrThrow();`,
+      ].join('\n'),
     );
   });
 
-  it('transforms create, update, delete, count, and upsert', () => {
+  it('transforms create, createMany, update, updateMany, delete, deleteMany, count, and upsert', () => {
     const input = [
       `await prisma.user.create({ data: { name: "Ada" } });`,
       `await prisma.user.create({ data });`,
+      `await prisma.user.createMany({ data: [{ name: "Ada" }] });`,
       `await prisma.user.update({ where: { id: 1 }, data: { name: "Grace" } });`,
+      `await prisma.user.updateMany({ where: { active: false }, data: { archived: true } });`,
       `await prisma.user.delete({ where: { id: 1 } });`,
+      `await prisma.user.deleteMany({ where: { archived: true } });`,
       `await prisma.user.count();`,
       `await prisma.user.count({ where: { active: true } });`,
       `await prisma.user.upsert({ where: { email }, create: { email }, update: { name: "Ada" } });`,
@@ -55,27 +66,60 @@ describe('transformSource', () => {
 
     const res = transformSource(input);
     expect(res.changed).toBe(true);
-    expect(res.transformedCount).toBe(7);
+    expect(res.transformedCount).toBe(10);
     expect(res.manualReview).toEqual([]);
     expect(res.code).toBe(
       [
-        `await db.orm.public.User.create({ data: { name: "Ada" } });`,
-        `await db.orm.public.User.create({ data });`,
-        `await db.orm.public.User.where({ id: 1 }).update({ data: { name: "Grace" } });`,
+        `await db.orm.public.User.create({ name: "Ada" });`,
+        `await db.orm.public.User.create(data);`,
+        `await db.orm.public.User.createAndCount([{ name: "Ada" }]);`,
+        `await db.orm.public.User.where({ id: 1 }).update({ name: "Grace" });`,
+        `await db.orm.public.User.where({ active: false }).updateAndCount({ archived: true });`,
         `await db.orm.public.User.where({ id: 1 }).delete();`,
-        `await db.orm.public.User.count();`,
-        `await db.orm.public.User.where({ active: true }).count();`,
+        `await db.orm.public.User.where({ archived: true }).deleteAndCount();`,
+        `await db.orm.public.User.aggregate((agg) => ({ total: agg.count() }));`,
+        `await db.orm.public.User.where({ active: true }).aggregate((agg) => ({ total: agg.count() }));`,
         `await db.orm.public.User.upsert({ conflictOn: { email }, create: { email }, update: { name: "Ada" } });`,
       ].join('\n'),
     );
   });
 
+  it('transforms distinct when paired with matching leading orderBy', () => {
+    const res = transformSource(
+      `await prisma.user.findMany({ orderBy: { email: "asc" }, distinct: ["email"] });`,
+    );
+    expect(res.changed).toBe(true);
+    expect(res.code).toBe(
+      `await db.orm.public.User.orderBy((u) => u.email.asc()).distinctOn((u) => [u.email]).all();`,
+    );
+  });
+
+  it('transforms callback $transaction and rewrites tx queries via tx.orm', () => {
+    const input = `
+      const result = await prisma.$transaction(async (tx) => {
+        const user = await tx.user.create({ data: { name: "Jane" } });
+        await tx.post.update({ where: { id: 1 }, data: { authorId: user.id } });
+        return user;
+      });
+    `;
+    const res = transformSource(input);
+    expect(res.changed).toBe(true);
+    expect(res.transformedCount).toBe(3);
+    expect(res.manualReview).toEqual([]);
+    expect(res.code).toContain(`await db.transaction(async (tx) => {`);
+    expect(res.code).toContain(`await tx.orm.public.User.create({ name: "Jane" });`);
+    expect(res.code).toContain(`await tx.orm.public.Post.where({ id: 1 }).update({ authorId: user.id });`);
+  });
+
   it('supports custom client, orm, and schema names', () => {
-    const res = transformSource(`const rows = await ctx.prisma.blogPost.findMany({ where: { published: true } });`, {
-      clientName: 'ctx.prisma',
-      ormName: 'orm',
-      schemaName: 'app',
-    });
+    const res = transformSource(
+      `const rows = await ctx.prisma.blogPost.findMany({ where: { published: true } });`,
+      {
+        clientName: 'ctx.prisma',
+        ormName: 'orm',
+        schemaName: 'app',
+      },
+    );
     expect(res.code).toBe(
       `const rows = await orm.app.BlogPost.where({ published: true }).all();`,
     );
@@ -109,9 +153,13 @@ describe('transformSource', () => {
     const input = [
       `await prisma.user.findMany({ ...opts });`,
       `await prisma.user.findMany(queryOpts);`,
-      `await prisma.user.findMany({ where: { active: true }, cursor: { id: 5 } });`,
-      `await prisma.user.createMany({ data: users });`,
-      `await prisma.$transaction(async (tx) => tx.user.findMany());`,
+      `await prisma.user.findMany({ where: { age: { gt: 18 } } });`,
+      `await prisma.user.findMany({ select: { posts: { select: { id: true } } } });`,
+      `await prisma.user.findMany({ include: { posts: { where: { published: true } } } });`,
+      `await prisma.user.findMany({ orderBy: [{ createdAt: "desc" }] });`,
+      `await prisma.user.findMany({ distinct: ["email"] });`,
+      `await prisma.user.aggregate({ _count: true });`,
+      `await prisma.$transaction([]);`,
       `await otherClient.user.findMany();`,
     ].join('\n');
 
@@ -119,12 +167,15 @@ describe('transformSource', () => {
     expect(res.changed).toBe(false);
     expect(res.transformedCount).toBe(0);
     expect(res.code).toBe(input);
-    expect(res.manualReview).toHaveLength(5);
-    expect(res.manualReview.map((m) => m.line)).toEqual([1, 2, 3, 4, 5]);
+    expect(res.manualReview.map((m) => m.line)).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9]);
     expect(res.manualReview[0]?.reason).toContain('Spread property');
     expect(res.manualReview[1]?.reason).toContain('Non-literal');
-    expect(res.manualReview[2]?.reason).toContain('Unsupported option "cursor"');
-    expect(res.manualReview[3]?.reason).toContain('Unsupported model method "createMany"');
-    expect(res.manualReview[4]?.reason).toContain('Client method "$transaction"');
+    expect(res.manualReview[2]?.reason).toContain('Filter operators');
+    expect(res.manualReview[3]?.reason).toContain('Nested or non-boolean "select"');
+    expect(res.manualReview[4]?.reason).toContain('Nested or non-boolean "include"');
+    expect(res.manualReview[5]?.reason).toContain('Non-literal "orderBy"');
+    expect(res.manualReview[6]?.reason).toContain('distinctOn');
+    expect(res.manualReview[7]?.reason).toContain('Unsupported model method "aggregate"');
+    expect(res.manualReview[8]?.reason).toContain('Non-callback "$transaction"');
   });
 });
