@@ -52,8 +52,8 @@ npx prisma-v8-codemod@latest src/ --write
      ```
 4. **Raw SQL (`$queryRaw`, `$executeRaw`)**:
    - Migrate to Prisma 8 SQL/typed-query helpers per the Prisma 8 upgrade guide.
-5. **Return-shape changes to verify with `tsc`**:
-   - `count(...)` is rewritten to `.aggregate((agg) => ({ total: agg.count() }))`, which returns `{ total: number }` instead of `number`. Update callers to read `.total`.
+5. **Verify `count` calls with `tsc`**:
+   - `count(...)` is rewritten to `.aggregate((agg) => ({ total: agg.count() })).then((r) => r.total)` so callers continue receiving a `number`.
 
 ## 4. Verify with TypeScript
 

@@ -51,12 +51,12 @@ npx prisma-v8-codemod src/routes/users.ts --write
 | `prisma.user.updateMany({ where, data })` | `db.orm.public.User.where(...).updateAndCount(data)` |
 | `prisma.user.delete({ where })` | `db.orm.public.User.where(...).delete()` |
 | `prisma.user.deleteMany({ where })` | `db.orm.public.User.where(...).deleteAndCount()` |
-| `prisma.user.count({ where })` | `db.orm.public.User.where(...).aggregate((agg) => ({ total: agg.count() }))` |
+| `prisma.user.count({ where })` | `db.orm.public.User.where(...).aggregate((agg) => ({ total: agg.count() })).then((r) => r.total)` |
 | `prisma.user.upsert({ where, create, update })` | `db.orm.public.User.upsert({ conflictOn: ..., create, update })` |
 | `prisma.user.findMany({ orderBy: { email: "asc" }, distinct: ["email"] })` | `db.orm.public.User.orderBy((u) => u.email.asc()).distinctOn((u) => [u.email]).all()` |
 | `prisma.$transaction(async (tx) => tx.user.create({ data }))` | `db.transaction(async (tx) => tx.orm.public.User.create(data))` |
 
-> **Note:** `count` is rewritten to `.aggregate((agg) => ({ total: agg.count() }))`, which returns `{ total: number }` in Prisma 8 instead of a plain `number`.
+> **Note:** `count` is rewritten to `.aggregate((agg) => ({ total: agg.count() })).then((r) => r.total)` so the awaited return type stays a `number`.
 
 ## Safe Skips & Manual Review
 

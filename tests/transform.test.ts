@@ -30,7 +30,7 @@ describe('transformSource', () => {
 
   it('transforms findFirst, findFirstOrThrow, findUnique, and findUniqueOrThrow', () => {
     const input = [
-      `const a = await prisma.user.findFirst({ where, take: 1 });`,
+      `const a = await prisma.user.findFirst({ where: { role: "member" }, take: 1 });`,
       `const b = await prisma.user.findFirstOrThrow({ where: { active: true } });`,
       `const c = await prisma.user.findUnique({ where: { id: userId }, select: { id: true } });`,
       `const d = await prisma.user.findUniqueOrThrow({ where: { email } });`,
@@ -42,7 +42,7 @@ describe('transformSource', () => {
     expect(res.manualReview).toEqual([]);
     expect(res.code).toBe(
       [
-        `const a = await db.orm.public.User.where(where).limit(1).first();`,
+        `const a = await db.orm.public.User.where({ role: "member" }).limit(1).first();`,
         `const b = await db.orm.public.User.where({ active: true }).firstOrThrow();`,
         `const c = await db.orm.public.User.whereUnique({ id: userId }).select("id").first();`,
         `const d = await db.orm.public.User.whereUnique({ email }).firstOrThrow();`,
@@ -77,8 +77,8 @@ describe('transformSource', () => {
         `await db.orm.public.User.where({ active: false }).updateAndCount({ archived: true });`,
         `await db.orm.public.User.where({ id: 1 }).delete();`,
         `await db.orm.public.User.where({ archived: true }).deleteAndCount();`,
-        `await db.orm.public.User.aggregate((agg) => ({ total: agg.count() }));`,
-        `await db.orm.public.User.where({ active: true }).aggregate((agg) => ({ total: agg.count() }));`,
+        `await db.orm.public.User.aggregate((agg) => ({ total: agg.count() })).then((r) => r.total);`,
+        `await db.orm.public.User.where({ active: true }).aggregate((agg) => ({ total: agg.count() })).then((r) => r.total);`,
         `await db.orm.public.User.upsert({ conflictOn: { email }, create: { email }, update: { name: "Ada" } });`,
       ].join('\n'),
     );
@@ -159,7 +159,9 @@ describe('transformSource', () => {
       `await prisma.user.findMany({ orderBy: [{ createdAt: "desc" }] });`,
       `await prisma.user.findMany({ distinct: ["email"] });`,
       `await prisma.user.aggregate({ _count: true });`,
-      `await prisma.$transaction([]);`,
+      `await prisma.$transaction([prisma.user.findMany(), prisma.user.count()]);`,
+      `await prisma.user.findMany({ where });`,
+      `await prisma.user.findMany({ where: { createdAt: where.createdAt } });`,
       `await otherClient.user.findMany();`,
     ].join('\n');
 
@@ -167,7 +169,7 @@ describe('transformSource', () => {
     expect(res.changed).toBe(false);
     expect(res.transformedCount).toBe(0);
     expect(res.code).toBe(input);
-    expect(res.manualReview.map((m) => m.line)).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9]);
+    expect(res.manualReview.map((m) => m.line)).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]);
     expect(res.manualReview[0]?.reason).toContain('Spread property');
     expect(res.manualReview[1]?.reason).toContain('Non-literal');
     expect(res.manualReview[2]?.reason).toContain('Filter operators');
@@ -177,5 +179,7 @@ describe('transformSource', () => {
     expect(res.manualReview[6]?.reason).toContain('distinctOn');
     expect(res.manualReview[7]?.reason).toContain('Unsupported model method "aggregate"');
     expect(res.manualReview[8]?.reason).toContain('Non-callback "$transaction"');
+    expect(res.manualReview[9]?.reason).toContain('Non-literal "where"');
+    expect(res.manualReview[10]?.reason).toContain('Dynamic expression in "where.createdAt"');
   });
 });

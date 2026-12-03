@@ -136,26 +136,67 @@ function extractObjectOptions(
   return { options };
 }
 
-function hasWhereOperators(expr: Node): boolean {
+function hasWhereOperators(expr: Node): string | null {
   if (!Node.isObjectLiteralExpression(expr)) {
-    return false;
+    return `Non-literal "where" expression may contain filter operators and requires manual review`;
   }
   for (const prop of expr.getProperties()) {
-    if (Node.isSpreadAssignment(prop)) return true;
+    if (Node.isSpreadAssignment(prop)) {
+      return `Spread property in "where" may contain filter operators and requires manual review`;
+    }
     if (Node.isShorthandPropertyAssignment(prop)) continue;
     if (Node.isPropertyAssignment(prop)) {
       const nameNode = prop.getNameNode();
-      if (Node.isComputedPropertyName(nameNode)) return true;
+      if (Node.isComputedPropertyName(nameNode)) {
+        return `Computed property in "where" requires manual review`;
+      }
       const name = prop.getName();
-      if (name === 'AND' || name === 'OR' || name === 'NOT') return true;
+      if (name === 'AND' || name === 'OR' || name === 'NOT') {
+        return `Logical operator "${name}" in "where" requires callback syntax in Prisma 8`;
+      }
       const init = prop.getInitializer();
-      if (!init) return true;
+      if (!init) {
+        return `Missing initializer in "where" requires manual review`;
+      }
       if (Node.isObjectLiteralExpression(init) || Node.isArrayLiteralExpression(init)) {
-        return true;
+        return `Filter operators (e.g. gt, in, contains, AND/OR) in "where" require callback syntax in Prisma 8`;
+      }
+      if (
+        Node.isPropertyAccessExpression(init) ||
+        Node.isElementAccessExpression(init) ||
+        Node.isCallExpression(init)
+      ) {
+        return `Dynamic expression in "where.${name}" may hold filter operators and requires manual review`;
       }
       continue;
     }
-    return true;
+    return `Unsupported syntax in "where" requires manual review`;
+  }
+  return null;
+}
+
+function isInsideFlaggedTransaction(node: Node, clientName: string): boolean {
+  let current = node.getParent();
+  while (current) {
+    if (Node.isCallExpression(current)) {
+      const expr = current.getExpression();
+      if (
+        Node.isPropertyAccessExpression(expr) &&
+        expr.getName() === '$transaction' &&
+        normalizeExprText(expr.getExpression().getText()) === clientName
+      ) {
+        const args = current.getArguments();
+        const firstArg = args[0];
+        const isCallback =
+          args.length === 1 &&
+          firstArg &&
+          (Node.isArrowFunction(firstArg) || Node.isFunctionExpression(firstArg));
+        if (!isCallback) {
+          return true;
+        }
+      }
+    }
+    current = current.getParent();
   }
   return false;
 }
@@ -279,7 +320,7 @@ function buildReplacement(
     if (methodName === 'findFirst') return { replacement: `${base}.first()` };
     if (methodName === 'findFirstOrThrow') return { replacement: `${base}.firstOrThrow()` };
     if (methodName === 'count') {
-      return { replacement: `${base}.aggregate((agg) => ({ total: agg.count() }))` };
+      return { replacement: `${base}.aggregate((agg) => ({ total: agg.count() })).then((r) => r.total)` };
     }
     if (methodName === 'deleteMany') return { replacement: `${base}.deleteAndCount()` };
     return { skipReason: `Method "${methodName}" called without arguments requires manual review` };
@@ -311,10 +352,9 @@ function buildReplacement(
     }
 
     const whereOpt = options.get('where');
-    if (whereOpt && hasWhereOperators(whereOpt.node)) {
-      return {
-        skipReason: `Filter operators (e.g. gt, in, contains, AND/OR) in "where" require callback syntax in Prisma 8`,
-      };
+    const whereReason = whereOpt ? hasWhereOperators(whereOpt.node) : null;
+    if (whereReason) {
+      return { skipReason: whereReason };
     }
 
     const parts: string[] = [base];
@@ -398,10 +438,9 @@ function buildReplacement(
             : `Method "updateMany" requires "data"`,
       };
     }
-    if (where && hasWhereOperators(where.node)) {
-      return {
-        skipReason: `Filter operators (e.g. gt, in, contains, AND/OR) in "where" require callback syntax in Prisma 8`,
-      };
+    const whereReason = where ? hasWhereOperators(where.node) : null;
+    if (whereReason) {
+      return { skipReason: whereReason };
     }
     const targetMethod = methodName === 'update' ? 'update' : 'updateAndCount';
     const whereChain = where ? `.where(${where.valueText})` : '';
@@ -420,10 +459,9 @@ function buildReplacement(
     if (methodName === 'delete' && !where) {
       return { skipReason: `Method "delete" requires "where"` };
     }
-    if (where && hasWhereOperators(where.node)) {
-      return {
-        skipReason: `Filter operators (e.g. gt, in, contains, AND/OR) in "where" require callback syntax in Prisma 8`,
-      };
+    const whereReason = where ? hasWhereOperators(where.node) : null;
+    if (whereReason) {
+      return { skipReason: whereReason };
     }
     const targetMethod = methodName === 'delete' ? 'delete' : 'deleteAndCount';
     const whereChain = where ? `.where(${where.valueText})` : '';
@@ -437,14 +475,13 @@ function buildReplacement(
       }
     }
     const where = options.get('where');
-    if (where && hasWhereOperators(where.node)) {
-      return {
-        skipReason: `Filter operators (e.g. gt, in, contains, AND/OR) in "where" require callback syntax in Prisma 8`,
-      };
+    const whereReason = where ? hasWhereOperators(where.node) : null;
+    if (whereReason) {
+      return { skipReason: whereReason };
     }
     const whereChain = where ? `.where(${where.valueText})` : '';
     return {
-      replacement: `${base}${whereChain}.aggregate((agg) => ({ total: agg.count() }))`,
+      replacement: `${base}${whereChain}.aggregate((agg) => ({ total: agg.count() })).then((r) => r.total)`,
     };
   }
 
@@ -460,10 +497,9 @@ function buildReplacement(
     if (!where || !create || !update) {
       return { skipReason: `Method "upsert" requires "where", "create", and "update"` };
     }
-    if (hasWhereOperators(where.node)) {
-      return {
-        skipReason: `Filter operators in "where" require manual review`,
-      };
+    const upsertWhereReason = hasWhereOperators(where.node);
+    if (upsertWhereReason) {
+      return { skipReason: upsertWhereReason };
     }
     return {
       replacement: `${base}.upsert({ conflictOn: ${where.valueText}, ${formatObjectField('create', create)}, ${formatObjectField('update', update)} })`,
@@ -490,6 +526,7 @@ function transformScopeCalls(
   for (let i = calls.length - 1; i >= 0; i--) {
     const call = calls[i];
     if (!call || call.wasForgotten()) continue;
+    if (isInsideFlaggedTransaction(call, clientName)) continue;
 
     const expr = call.getExpression();
     if (!Node.isPropertyAccessExpression(expr)) continue;
