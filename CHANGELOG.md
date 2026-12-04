@@ -2,6 +2,13 @@
 
 All notable changes to `prisma-v8-codemod` are documented in this file.
 
+## [0.3.5] - 2026-12-04
+
+### Added
+- Added `--target <rc.28|8.0.1-dev>` CLI and `TransformOptions.target` support so `8.0.1-dev` targets emit `.updateFirst()` and `.deleteFirst()` instead of `.update()` and `.delete()`.
+- Flag nullable/undefined `where` values (`null`, `undefined`, `?? undefined`, `|| undefined`) on `findUnique` and `findUniqueOrThrow` (`ORM.ARGUMENT_INVALID` protection).
+- Documented `updateFirst`/`deleteFirst` and `whereUnique` strictness in `README.md`.
+
 ## [0.3.4] - 2026-12-04
 
 ### Fixed

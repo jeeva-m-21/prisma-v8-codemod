@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { Project } from 'ts-morph';
 import { loadPrismaSchema, ModelSchemaInfo } from './schema.js';
-import { ManualReviewItem, transformSourceFile } from './transform.js';
+import { ManualReviewItem, PrismaTarget, transformSourceFile } from './transform.js';
 
 interface CliArgs {
   paths: string[];
@@ -12,6 +12,7 @@ interface CliArgs {
   clientName: string;
   ormName: string;
   schemaName: string;
+  target: PrismaTarget;
   prismaSchemaPath?: string;
   help: boolean;
 }
@@ -32,6 +33,7 @@ Options:
   --client <expr>           Prisma 7 client identifier/expression (default: "prisma")
   --orm <expr>              Prisma 8 ORM root expression (default: "db.orm")
   --schema <name>           Default Prisma 8 schema namespace (default: "public")
+  --target <version>        Target Prisma 8 API: "rc.28" or "8.0.1-dev" (default: "rc.28")
   --prisma-schema <path>    Path to schema.prisma for exact model & @@schema mapping
   -h, --help                Show this help message
 `);
@@ -46,6 +48,7 @@ export function parseCliArgs(argv: string[]): CliArgs {
     clientName: 'prisma',
     ormName: 'db.orm',
     schemaName: 'public',
+    target: 'rc.28',
     help: false,
   };
 
@@ -73,6 +76,12 @@ export function parseCliArgs(argv: string[]): CliArgs {
       const val = argv[++i];
       if (!val) throw new Error('Missing value for --schema');
       args.schemaName = val;
+    } else if (token === '--target') {
+      const val = argv[++i];
+      if (val !== 'rc.28' && val !== '8.0.1-dev') {
+        throw new Error('Invalid value for --target (expected "rc.28" or "8.0.1-dev")');
+      }
+      args.target = val;
     } else if (token === '--prisma-schema') {
       const val = argv[++i];
       if (!val) throw new Error('Missing value for --prisma-schema');
@@ -204,6 +213,7 @@ function main(): void {
       clientName: args.clientName,
       ormName: args.ormName,
       schemaName: args.schemaName,
+      target: args.target,
       models,
     });
 

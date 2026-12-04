@@ -354,4 +354,34 @@ describe('transformSource', () => {
     expect(unsafeRes.changed).toBe(false);
     expect(unsafeRes.manualReview).toHaveLength(8);
   });
+
+  it('supports --target 8.0.1-dev (updateFirst/deleteFirst) and flags nullable whereUnique', () => {
+    const devRes = transformSource(
+      [
+        `await prisma.user.update({ where: { id: 1 }, data: { name: 'Ada' } });`,
+        `await prisma.user.delete({ where: { id: 1 } });`,
+      ].join('\n'),
+      { target: '8.0.1-dev' },
+    );
+    expect(devRes.code).toBe(
+      [
+        `await db.orm.public.User.where({ id: 1 }).updateFirst({ name: 'Ada' });`,
+        `await db.orm.public.User.where({ id: 1 }).deleteFirst();`,
+      ].join('\n'),
+    );
+    expect(devRes.manualReview).toHaveLength(2);
+    expect(devRes.manualReview[0]?.reason).toContain('updateFirst()');
+    expect(devRes.manualReview[1]?.reason).toContain('deleteFirst()');
+
+    const nullableUnique = transformSource(
+      [
+        `await prisma.user.findUnique({ where: { email: null } });`,
+        `await prisma.user.findUniqueOrThrow({ where: { id: maybeId ?? undefined } });`,
+      ].join('\n'),
+    );
+    expect(nullableUnique.changed).toBe(false);
+    expect(nullableUnique.manualReview).toHaveLength(2);
+    expect(nullableUnique.manualReview[0]?.reason).toContain('ORM.ARGUMENT_INVALID');
+    expect(nullableUnique.manualReview[1]?.reason).toContain('ORM.ARGUMENT_INVALID');
+  });
 });

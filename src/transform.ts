@@ -9,6 +9,8 @@ import {
 } from 'ts-morph';
 import { ModelSchemaInfo, toPascalCase } from './schema.js';
 
+export type PrismaTarget = 'rc.28' | '8.0.1-dev';
+
 export interface TransformOptions {
   /** Prisma 7 client identifier or member expression (default: "prisma") */
   clientName?: string;
@@ -16,6 +18,8 @@ export interface TransformOptions {
   ormName?: string;
   /** Default database schema namespace in Prisma 8 (default: "public") */
   schemaName?: string;
+  /** Target Prisma 8 API version (default: "rc.28") */
+  target?: PrismaTarget;
   /** Optional map of Prisma 7 delegate name -> Prisma 8 model/schema info */
   models?: Map<string, ModelSchemaInfo>;
 }
@@ -562,12 +566,25 @@ function validateMutationData(node: Node, context: string): string | undefined {
   return undefined;
 }
 
+function isNullishOrFallbackExpression(node: Node): boolean {
+  if (Node.isNullLiteral(node) || Node.isVoidExpression(node)) return true;
+  if (Node.isIdentifier(node) && node.getText() === 'undefined') return true;
+  if (Node.isBinaryExpression(node)) {
+    const op = node.getOperatorToken().getKind();
+    if (op === SyntaxKind.BarBarToken || op === SyntaxKind.QuestionQuestionToken) {
+      return isNullishOrFallbackExpression(node.getRight());
+    }
+  }
+  return false;
+}
+
 function buildReplacement(
   base: string,
   modelName: string,
   methodName: string,
   args: Node[],
   relationFields?: Set<string>,
+  target: PrismaTarget = 'rc.28',
 ): { replacement: string; note?: string } | { skipReason: string } {
   if (args.length > 1) {
     return { skipReason: `Expected at most 1 argument for "${methodName}", got ${args.length}` };
@@ -630,6 +647,15 @@ function buildReplacement(
           return {
             skipReason: `Method "${methodName}" with multiple or non-literal "where" fields requires manual review (Prisma 8 whereUnique() only accepts a single unique constraint)`,
           };
+        }
+        const uniqueProp = whereOpt.node.getProperties()[0]!;
+        if (Node.isPropertyAssignment(uniqueProp)) {
+          const init = uniqueProp.getInitializer();
+          if (init && isNullishOrFallbackExpression(init)) {
+            return {
+              skipReason: `Method "${methodName}" with nullable/undefined "where.${uniqueProp.getName()}" requires manual review (Prisma 8 whereUnique() throws ORM.ARGUMENT_INVALID on null/undefined)`,
+            };
+          }
         }
       }
       const res = buildWhereChains(whereOpt.node, paramName, !isUnique);
@@ -755,9 +781,10 @@ function buildReplacement(
         replacement: `${base}${whereChain}.updateAndCount(${data.valueText}).then((count) => ({ count }))`,
       };
     }
+    const singleUpdateMethod = target === '8.0.1-dev' ? 'updateFirst' : 'update';
     return {
-      replacement: `${base}${whereChain}${proj.chains.join('')}.update(${data.valueText})`,
-      note: 'Prisma 8 returns null instead of throwing P2025 on update(); check error handling',
+      replacement: `${base}${whereChain}${proj.chains.join('')}.${singleUpdateMethod}(${data.valueText})`,
+      note: `Prisma 8 returns null instead of throwing P2025 on ${singleUpdateMethod}(); check error handling`,
     };
   }
 
@@ -795,9 +822,10 @@ function buildReplacement(
         replacement: `${base}${whereChain}.deleteAndCount().then((count) => ({ count }))`,
       };
     }
+    const singleDeleteMethod = target === '8.0.1-dev' ? 'deleteFirst' : 'delete';
     return {
-      replacement: `${base}${whereChain}${proj.chains.join('')}.delete()`,
-      note: 'Prisma 8 returns null instead of throwing P2025 on delete(); check error handling',
+      replacement: `${base}${whereChain}${proj.chains.join('')}.${singleDeleteMethod}()`,
+      note: `Prisma 8 returns null instead of throwing P2025 on ${singleDeleteMethod}(); check error handling`,
     };
   }
 
@@ -850,13 +878,13 @@ function buildReplacement(
 function transformScopeCalls(
   root: Node,
   sourceFile: SourceFile,
-  options: Required<Pick<TransformOptions, 'clientName' | 'ormName' | 'schemaName'>> & {
+  options: Required<Pick<TransformOptions, 'clientName' | 'ormName' | 'schemaName' | 'target'>> & {
     models?: Map<string, ModelSchemaInfo>;
   },
   manualReview: ManualReviewItem[],
 ): number {
   const clientName = normalizeExprText(options.clientName);
-  const { ormName, schemaName: defaultSchema, models } = options;
+  const { ormName, schemaName: defaultSchema, target, models } = options;
 
   let transformedCount = 0;
 
@@ -938,6 +966,7 @@ function transformScopeCalls(
             clientName: txParam,
             ormName: `${txParam}.orm`,
             schemaName: defaultSchema,
+            target,
             models,
           },
           manualReview,
@@ -1031,6 +1060,7 @@ function transformScopeCalls(
       methodName,
       call.getArguments(),
       modelInfo?.relationFields,
+      target,
     );
     if ('skipReason' in result) {
       manualReview.push({
@@ -1076,6 +1106,7 @@ export function transformSourceFile(
       clientName: options.clientName ?? 'prisma',
       ormName: options.ormName ?? 'db.orm',
       schemaName: options.schemaName ?? 'public',
+      target: options.target ?? 'rc.28',
       models: options.models,
     },
     manualReview,

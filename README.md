@@ -74,6 +74,7 @@ npx prisma-v8-codemod src/ --client this.prisma --orm db.orm --schema app --writ
 | `--client <expr>` | `prisma` | Prisma 7 client identifier or member expression (e.g. `ctx.prisma`) |
 | `--orm <expr>` | `db.orm` | Prisma 8 ORM root expression |
 | `--schema <name>` | `public` | Default database schema namespace |
+| `--target <version>` | `rc.28` | Target Prisma 8 API: `rc.28` (`.update`/`.delete`) or `8.0.1-dev` (`.updateFirst`/`.deleteFirst`) |
 | `--prisma-schema <path>` | `prisma/schema.prisma` (if present) | Path to `schema.prisma` for exact model names and `@@schema("...")` namespaces |
 | `-h`, `--help` | | Show help |
 
@@ -87,11 +88,11 @@ npx prisma-v8-codemod src/ --client this.prisma --orm db.orm --schema app --writ
 | `prisma.user.findUnique({ where })` | `db.orm.public.User.whereUnique(...).first()` |
 | `prisma.user.findUniqueOrThrow({ where })` | `db.orm.public.User.whereUnique(...).firstOrThrow()` |
 | `prisma.user.create({ data })` | `db.orm.public.User.create(data)` |
-| `prisma.user.createMany({ data })` | `db.orm.public.User.createAndCount(data)` |
-| `prisma.user.update({ where, data })` | `db.orm.public.User.where(...).update(data)` |
-| `prisma.user.updateMany({ where, data })` | `db.orm.public.User.where(...).updateAndCount(data)` |
-| `prisma.user.delete({ where })` | `db.orm.public.User.where(...).delete()` |
-| `prisma.user.deleteMany({ where })` | `db.orm.public.User.where(...).deleteAndCount()` |
+| `prisma.user.createMany({ data })` | `db.orm.public.User.createAndCount(data).then((count) => ({ count }))` |
+| `prisma.user.update({ where, data })` | `db.orm.public.User.where(...).update(data)` *(or `.updateFirst(data)` with `--target 8.0.1-dev`)* |
+| `prisma.user.updateMany({ where, data })` | `db.orm.public.User.where(...).updateAndCount(data).then((count) => ({ count }))` |
+| `prisma.user.delete({ where })` | `db.orm.public.User.where(...).delete()` *(or `.deleteFirst()` with `--target 8.0.1-dev`)* |
+| `prisma.user.deleteMany({ where })` | `db.orm.public.User.where(...).deleteAndCount().then((count) => ({ count }))` |
 | `prisma.user.count({ where })` | `db.orm.public.User.where(...).aggregate((agg) => ({ total: agg.count() })).then((r) => r.total)` |
 | `prisma.user.upsert({ where, create, update })` | `db.orm.public.User.upsert({ conflictOn: ..., create, update })` |
 | `prisma.user.findMany({ where: { age: { gt: 18 } } })` | `db.orm.public.User.where((u) => u.age.gt(18)).all()` |
@@ -103,7 +104,8 @@ npx prisma-v8-codemod src/ --client this.prisma --orm db.orm --schema app --writ
 
 ## Behavior Changes to Know About
 
-- **`update()` and `delete()` return `null` instead of throwing `P2025`:** In Prisma 7, `update({ where, data })` and `delete({ where })` throw a `P2025` error if no matching row exists. In Prisma 8, `.where(...).update(...)` and `.where(...).delete()` return `null` instead. `prisma-v8-codemod` rewrites these calls and logs a `P2025` warning in the **Manual Review Needed** report so you can double-check `try`/`catch` blocks or null handling.
+- **`update()` / `updateFirst()` and `delete()` / `deleteFirst()` return `null` instead of throwing `P2025`:** In Prisma 7, `update({ where, data })` and `delete({ where })` throw a `P2025` error if no matching row exists. In Prisma 8 (`rc.28`: `.update()` / `.delete()`, `>= 8.0.1-dev`: `.updateFirst()` / `.deleteFirst()`), they return `null` instead. `prisma-v8-codemod` rewrites these calls and logs a `P2025` warning in the **Manual Review Needed** report so you can double-check `try`/`catch` blocks or null handling.
+- **`whereUnique()` runtime strictness (`ORM.ARGUMENT_INVALID`):** In Prisma 8, `.whereUnique(...)` validates its argument at runtime and throws `ORM.ARGUMENT_INVALID` if any key field is `null`/`undefined` or only a partial composite unique key is passed. `prisma-v8-codemod` flags explicit `null`/`undefined` fallbacks and multi-field `where` objects on `findUnique`/`findUniqueOrThrow` for manual review.
 
 ## Safe Skips & Manual Review
 
