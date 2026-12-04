@@ -461,6 +461,38 @@ function formatObjectField(key: string, opt: ExtractedOption): string {
   return opt.isShorthand && opt.valueText === key ? key : `${key}: ${opt.valueText}`;
 }
 
+function pickSafeParamName(modelName: string, scopeNode: Node): string {
+  const base = modelName.charAt(0).toLowerCase() || 'm';
+  const used = new Set(
+    scopeNode.getDescendantsOfKind(SyntaxKind.Identifier).map((id) => id.getText()),
+  );
+  const candidates = [base, `_${base}`, 'row', 'item', 'record'];
+  for (const candidate of candidates) {
+    if (!used.has(candidate)) return candidate;
+  }
+  let n = 1;
+  while (used.has(`${base}${n}`)) {
+    n += 1;
+  }
+  return `${base}${n}`;
+}
+
+function hasInternalComments(node: Node): boolean {
+  for (const d of node.getDescendants()) {
+    if (d.getLeadingCommentRanges().length > 0 || d.getTrailingCommentRanges().length > 0) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function isNegativeExpression(node: Node): boolean {
+  if (Node.isPrefixUnaryExpression(node) && node.getOperatorToken() === SyntaxKind.MinusToken) {
+    return true;
+  }
+  return Node.isNumericLiteral(node) && Number(node.getLiteralValue()) < 0;
+}
+
 function buildReplacement(
   base: string,
   modelName: string,
@@ -487,12 +519,18 @@ function buildReplacement(
     return { skipReason: `Non-literal options argument in "${methodName}" cannot be safely transformed` };
   }
 
+  if (hasInternalComments(arg)) {
+    return {
+      skipReason: `Query options in "${methodName}" contain comments that would be stripped; requires manual review`,
+    };
+  }
+
   const extracted = extractObjectOptions(arg);
   if ('error' in extracted) {
     return { skipReason: extracted.error };
   }
   const { options } = extracted;
-  const paramName = modelName.charAt(0).toLowerCase() || 'm';
+  const paramName = pickSafeParamName(modelName, arg);
 
   if (READ_METHODS.has(methodName)) {
     const allowed = new Set<string>(READ_OPTION_ORDER);
@@ -538,6 +576,11 @@ function buildReplacement(
         if ('skipReason' in res) return res;
         parts.push(res.callText);
       } else if (key === 'take') {
+        if (isNegativeExpression(opt.node)) {
+          return {
+            skipReason: `Negative "take" is not supported by Prisma 8 limit() and requires manual review`,
+          };
+        }
         parts.push(`.limit(${opt.valueText})`);
       } else if (key === 'skip') {
         parts.push(`.offset(${opt.valueText})`);
@@ -719,23 +762,59 @@ function transformScopeCalls(
         firstArg &&
         (Node.isArrowFunction(firstArg) || Node.isFunctionExpression(firstArg))
       ) {
-        const txParam = firstArg.getParameters()[0]?.getName();
-        if (txParam) {
-          transformedCount += transformScopeCalls(
-            firstArg.getBody(),
-            sourceFile,
-            {
-              clientName: txParam,
-              ormName: `${txParam}.orm`,
-              schemaName: defaultSchema,
-              models,
-            },
-            manualReview,
-          );
-          expr.replaceWithText(`${getDbRoot(ormName)}.transaction`);
-          transformedCount += 1;
+        const firstParam = firstArg.getParameters()[0];
+        const nameNode = firstParam?.getNameNode();
+        const txParam =
+          firstParam && !firstParam.isRestParameter() && nameNode && Node.isIdentifier(nameNode)
+            ? nameNode.getText()
+            : undefined;
+
+        if (!txParam) {
+          const { line, column } = sourceFile.getLineAndColumnAtPos(call.getStart());
+          manualReview.push({
+            filePath: sourceFile.getFilePath(),
+            line,
+            column,
+            reason: `Destructured or unsupported "$transaction" callback parameter requires manual migration`,
+            snippet: getSnippet(call),
+          });
           continue;
         }
+
+        const body = firstArg.getBody();
+        const bodySnapshot = body.getText();
+        const reviewStart = manualReview.length;
+        const innerTransformed = transformScopeCalls(
+          body,
+          sourceFile,
+          {
+            clientName: txParam,
+            ormName: `${txParam}.orm`,
+            schemaName: defaultSchema,
+            models,
+          },
+          manualReview,
+        );
+
+        if (manualReview.length > reviewStart) {
+          const firstInnerReason = manualReview[reviewStart]?.reason ?? 'Unsupported inner query';
+          manualReview.length = reviewStart;
+          body.replaceWithText(bodySnapshot);
+          const { line, column } = sourceFile.getLineAndColumnAtPos(call.getStart());
+          manualReview.push({
+            filePath: sourceFile.getFilePath(),
+            line,
+            column,
+            reason: `Transaction left unchanged to avoid partial migration: ${firstInnerReason}`,
+            snippet: getSnippet(call),
+          });
+          continue;
+        }
+
+        transformedCount += innerTransformed;
+        expr.replaceWithText(`${getDbRoot(ormName)}.transaction`);
+        transformedCount += 1;
+        continue;
       }
 
       const { line, column } = sourceFile.getLineAndColumnAtPos(call.getStart());

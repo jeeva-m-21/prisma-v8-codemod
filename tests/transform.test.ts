@@ -231,4 +231,56 @@ describe('transformSource', () => {
       ].join('\n'),
     );
   });
+
+  it('avoids callback parameter shadowing when user variable matches model initial', () => {
+    const input = `
+      const u = 18;
+      await prisma.user.findMany({ where: { age: { gt: u } } });
+    `;
+    const res = transformSource(input);
+    expect(res.changed).toBe(true);
+    expect(res.manualReview).toEqual([]);
+    expect(res.code).toContain(`db.orm.public.User.where((_u) => _u.age.gt(u)).all()`);
+  });
+
+  it('skips destructured $transaction params and rolls back partially-flagged transactions', () => {
+    const destructured = `
+      await prisma.$transaction(async ({ user }) => user.findMany());
+    `;
+    const dRes = transformSource(destructured);
+    expect(dRes.changed).toBe(false);
+    expect(dRes.manualReview).toHaveLength(1);
+    expect(dRes.manualReview[0]?.reason).toContain('Destructured');
+
+    const partial = `
+      await prisma.$transaction(async (tx) => {
+        await tx.user.create({ data: { email: 'a@b.com' } });
+        return tx.user.findMany({ cursor: { id: 1 } });
+      });
+    `;
+    const pRes = transformSource(partial);
+    expect(pRes.changed).toBe(false);
+    expect(pRes.code).toContain(`prisma.$transaction(async (tx) =>`);
+    expect(pRes.code).toContain(`tx.user.create({ data: { email: 'a@b.com' } })`);
+    expect(pRes.manualReview).toHaveLength(1);
+    expect(pRes.manualReview[0]?.reason).toContain('Transaction left unchanged');
+  });
+
+  it('skips queries with inline comments or negative take', () => {
+    const withComment = `
+      await prisma.user.findMany({ where: { /* tenant */ orgId: 1 } });
+    `;
+    const cRes = transformSource(withComment);
+    expect(cRes.changed).toBe(false);
+    expect(cRes.manualReview).toHaveLength(1);
+    expect(cRes.manualReview[0]?.reason).toContain('comments');
+
+    const negTake = `
+      await prisma.user.findMany({ take: -10 });
+    `;
+    const nRes = transformSource(negTake);
+    expect(nRes.changed).toBe(false);
+    expect(nRes.manualReview).toHaveLength(1);
+    expect(nRes.manualReview[0]?.reason).toContain('Negative "take"');
+  });
 });

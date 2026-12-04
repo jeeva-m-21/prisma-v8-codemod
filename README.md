@@ -7,6 +7,8 @@
 
 An AST-based TypeScript codemod (powered by [`ts-morph`](https://ts-morph.com/)) that migrates Prisma 7 queries (`prisma.<model>.<method>(...)`) to Prisma 8's fluent ORM API (`db.orm.<schema>.<Model>...`), file-by-file or route-by-route.
 
+![prisma-v8-codemod dry-run demo](./docs/demo.gif)
+
 ```ts
 // Before (Prisma 7)
 const users = await prisma.user.findMany({
@@ -54,6 +56,8 @@ Apply transformations in-place to a single route or directory:
 npx prisma-v8-codemod src/routes/users.ts --write
 ```
 
+> **Tip:** Run Prettier (or your formatter) after `--write` to format chained queries across multiple lines.
+
 Custom client expression and schema namespace:
 
 ```bash
@@ -66,6 +70,7 @@ npx prisma-v8-codemod src/ --client this.prisma --orm db.orm --schema app --writ
 | --- | --- | --- |
 | `--dry` | `true` (unless `--write`) | Print line-by-line diffs without modifying files |
 | `--write`, `-w` | `false` | Write transformed files to disk |
+| `--fail-on-review` | `false` | Exit with code `1` if any queries require manual review |
 | `--client <expr>` | `prisma` | Prisma 7 client identifier or member expression (e.g. `ctx.prisma`) |
 | `--orm <expr>` | `db.orm` | Prisma 8 ORM root expression |
 | `--schema <name>` | `public` | Default database schema namespace |
@@ -113,13 +118,13 @@ Dry-run results across 7 open-source Prisma TypeScript codebases (excluding life
 
 | Repository | Client Flag | Auto-Rewritten | Manual Review | Coverage |
 |---|---|---:|---:|---:|
-| `prisma/prisma-examples` (`orm/elysia`) | `prisma` | 8 | 0 | 100% |
-| `VaibhavArora314/nextjs-starter` | `prisma` | 4 | 0 | 100% |
-| `prisma/prisma-examples` (`orm/express`) | `prisma` | 12 | 1 | 92% |
-| `prisma/prisma-examples` (`orm/fastify`) | `prisma` | 12 | 1 | 92% |
-| `prisma/prisma-examples` (`orm/hapi`) | `prisma` | 11 | 2 | 85% |
-| `YounesseElkars/Express-Prisma-TypeScript` | `--client db` | 14 | 4 | 78% |
-| `7codeRO/nest-prisma-rest-api-boilerplate` | `--client this.prisma` | 3 | 8 | 27% |
+| [`prisma/prisma-examples` (`orm/elysia`)](https://github.com/prisma/prisma-examples/tree/main/orm/elysia) | `prisma` | 8 | 0 | 100% |
+| [`VaibhavArora314/nextjs-starter`](https://github.com/VaibhavArora314/nextjs-starter) | `prisma` | 4 | 0 | 100% |
+| [`prisma/prisma-examples` (`orm/express`)](https://github.com/prisma/prisma-examples/tree/main/orm/express) | `prisma` | 12 | 1 | 92% |
+| [`prisma/prisma-examples` (`orm/fastify`)](https://github.com/prisma/prisma-examples/tree/main/orm/fastify) | `prisma` | 12 | 1 | 92% |
+| [`prisma/prisma-examples` (`orm/hapi`)](https://github.com/prisma/prisma-examples/tree/main/orm/hapi) | `prisma` | 11 | 2 | 85% |
+| [`YounesseElkars/Express-Prisma-TypeScript`](https://github.com/YounesseElkars/Express-Prisma-TypeScript) | `--client db` | 14 | 4 | 78% |
+| [`7codeRO/nest-prisma-rest-api-boilerplate`](https://github.com/7codeRO/nest-prisma-rest-api-boilerplate) | `--client this.prisma` | 3 | 8 | 27% |
 | **Total** | | **64** | **16** | **80%** |
 
 Remaining manual-review items are intentionally conservative: spread `where` objects (`...or`), dynamic `where` variables, nested `select` relations, and `cursor` pagination.

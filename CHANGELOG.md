@@ -1,0 +1,45 @@
+# Changelog
+
+All notable changes to `prisma-v8-codemod` are documented in this file.
+
+## [0.3.2] - 2026-12-04
+
+### Fixed
+- Avoid callback parameter shadowing when a user variable matches the model initial (e.g. `u` for `User` falls back to `_u`, `row`, etc.).
+- Skip and flag destructured `$transaction` callback parameters (e.g. `async ({ user }) => ...`).
+- Roll back the entire `$transaction` if any inner query requires manual review so transactions are never half-migrated.
+- Flag queries containing inline comments inside options instead of stripping comments.
+- Flag negative `take` values instead of emitting invalid `.limit(-N)`.
+- Print a clean one-line error for missing CLI paths instead of a stack trace.
+
+### Added
+- `--fail-on-review` CLI flag (exits with code `1` when manual review items remain).
+- Terminal dry-run GIF (`docs/demo.gif`), linked benchmark repos, and Prettier tip in `README.md`.
+- Bug report issue template (`.github/ISSUE_TEMPLATE/bug-report.md`) and automated GitHub Release creation in `release.yml`.
+
+## [0.3.1] - 2026-12-04
+
+### Added
+- Support safe primitive conversion calls (`Number(...)`, `String(...)`, `Boolean(...)`, `parseInt(...)`, `parseFloat(...)`) inside `where` clauses.
+- Support `select` and `include` projection chains on `create`, `update`, and `delete` mutations.
+- Added `scripts/verify-prisma8-types.mjs` and a `prisma8-typecheck` CI job verifying transformed output against `@prisma/orm-postgres` with `tsc --noEmit`.
+- Added 7-repo real-world benchmark table to `README.md` (64/80 queries auto-rewritten, 80% coverage).
+
+## [0.3.0] - 2026-12-03
+
+### Added
+- Support `where` comparison, array, and string pattern operators (`gt`, `gte`, `lt`, `lte`, `not`, `in`, `notIn`, `contains`, `startsWith`, `endsWith`, `mode: "insensitive"`) via callback syntax.
+- Preserve `number` return type for `count()` via `.aggregate((agg) => ({ total: agg.count() })).then((r) => r.total)`.
+- Skip array `$transaction([...])` and flag non-literal/spread `where` variables safely for manual review.
+- Added `CONTRIBUTING.md`, `SECURITY.md`, and `.github/ISSUE_TEMPLATE/unsupported-query.md`.
+
+## [0.2.1] - 2026-12-03
+
+### Fixed
+- Align `findMany`, `findUnique`, `createMany`, `updateMany`, `deleteMany`, `distinctOn`, and `$transaction` mappings with Prisma 8 ORM APIs.
+- Ship `SKILL.md` in the published npm package.
+
+## [0.2.0] - 2026-12-03
+
+### Added
+- Initial AST-based Prisma 7 to Prisma 8 codemod CLI (`prisma-v8-codemod`) and programmatic API (`transformSource`, `parsePrismaSchema`).
