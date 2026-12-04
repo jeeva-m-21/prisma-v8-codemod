@@ -7,6 +7,8 @@
 
 An AST-based TypeScript codemod (powered by [`ts-morph`](https://ts-morph.com/)) that migrates Prisma 7 queries (`prisma.<model>.<method>(...)`) to Prisma 8's fluent ORM API (`db.orm.<schema>.<Model>...`), file-by-file or route-by-route.
 
+> **Beta:** Targets Prisma 8 RC (`rc.28`, or `--target 8.0.1-dev` for post-`rc.28` builds). Always review the dry-run diff before using `--write`.
+
 ![prisma-v8-codemod dry-run demo](./docs/demo.gif)
 
 ```ts
