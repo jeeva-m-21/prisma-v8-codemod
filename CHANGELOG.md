@@ -2,6 +2,13 @@
 
 All notable changes to `prisma-v8-codemod` are documented in this file.
 
+## [0.3.3] - 2026-12-04
+
+### Added
+- Log a `P2025` behavior warning in the **Manual Review Needed** report for every rewritten `update()` and `delete()` call (since Prisma 8 returns `null` instead of throwing `P2025`).
+- Documented the `P2025` null-return behavior change and Prisma `8.0.0-rc.28` verification in `README.md`.
+- Pinned CI's `prisma8-typecheck` job to `@prisma/orm-postgres@8.0.0-rc.28`.
+
 ## [0.3.2] - 2026-12-04
 
 ### Fixed

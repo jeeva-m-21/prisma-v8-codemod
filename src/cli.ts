@@ -235,7 +235,7 @@ function main(): void {
       console.log(`- ${rel}:${item.line}:${item.column} — ${item.reason}`);
       console.log(`  ${item.snippet}`);
     }
-    if (args.failOnReview) {
+    if (args.failOnReview && allManualReview.some((m) => m.kind !== 'note')) {
       process.exit(1);
     }
   }

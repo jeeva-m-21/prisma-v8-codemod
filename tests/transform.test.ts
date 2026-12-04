@@ -67,7 +67,8 @@ describe('transformSource', () => {
     const res = transformSource(input);
     expect(res.changed).toBe(true);
     expect(res.transformedCount).toBe(10);
-    expect(res.manualReview).toEqual([]);
+    expect(res.manualReview.filter((m) => m.kind !== 'note')).toEqual([]);
+    expect(res.manualReview.filter((m) => m.kind === 'note')).toHaveLength(2);
     expect(res.code).toBe(
       [
         `await db.orm.public.User.create({ name: "Ada" });`,
@@ -105,7 +106,8 @@ describe('transformSource', () => {
     const res = transformSource(input);
     expect(res.changed).toBe(true);
     expect(res.transformedCount).toBe(3);
-    expect(res.manualReview).toEqual([]);
+    expect(res.manualReview.filter((m) => m.kind !== 'note')).toEqual([]);
+    expect(res.manualReview.filter((m) => m.kind === 'note')).toHaveLength(1);
     expect(res.code).toContain(`await db.transaction(async (tx) => {`);
     expect(res.code).toContain(`await tx.orm.public.User.create({ name: "Jane" });`);
     expect(res.code).toContain(`await tx.orm.public.Post.where({ id: 1 }).update({ authorId: user.id });`);
@@ -220,7 +222,8 @@ describe('transformSource', () => {
     ].join('\n');
 
     const res = transformSource(input, { filePath: 'src/routes/posts.ts' });
-    expect(res.manualReview).toEqual([]);
+    expect(res.manualReview.filter((m) => m.kind !== 'note')).toEqual([]);
+    expect(res.manualReview.filter((m) => m.kind === 'note')).toHaveLength(2);
     expect(res.transformedCount).toBe(4);
     expect(res.code).toBe(
       [
@@ -282,5 +285,23 @@ describe('transformSource', () => {
     expect(nRes.changed).toBe(false);
     expect(nRes.manualReview).toHaveLength(1);
     expect(nRes.manualReview[0]?.reason).toContain('Negative "take"');
+  });
+
+  it('adds P2025 behavior notes for rewritten update/delete without rolling back transactions', () => {
+    const input = `
+      await prisma.$transaction(async (tx) => {
+        await tx.user.update({ where: { id: 1 }, data: { name: 'Ada' } });
+        return tx.user.delete({ where: { id: 2 } });
+      });
+    `;
+    const res = transformSource(input);
+    expect(res.changed).toBe(true);
+    expect(res.transformedCount).toBe(3);
+    expect(res.code).toContain(`tx.orm.public.User.where({ id: 1 }).update({ name: 'Ada' })`);
+    expect(res.code).toContain(`tx.orm.public.User.where({ id: 2 }).delete()`);
+    expect(res.manualReview).toHaveLength(2);
+    expect(res.manualReview.every((m) => m.kind === 'note' && m.reason.includes('P2025'))).toBe(
+      true,
+    );
   });
 });

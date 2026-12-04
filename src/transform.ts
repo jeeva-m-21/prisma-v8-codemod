@@ -26,6 +26,8 @@ export interface ManualReviewItem {
   column: number;
   reason: string;
   snippet: string;
+  /** 'skip' = query left untouched; 'note' = rewritten with a runtime behavior warning */
+  kind?: 'skip' | 'note';
 }
 
 export interface TransformResult {
@@ -498,7 +500,7 @@ function buildReplacement(
   modelName: string,
   methodName: string,
   args: Node[],
-): { replacement: string } | { skipReason: string } {
+): { replacement: string; note?: string } | { skipReason: string } {
   if (args.length > 1) {
     return { skipReason: `Expected at most 1 argument for "${methodName}", got ${args.length}` };
   }
@@ -656,6 +658,11 @@ function buildReplacement(
     const targetMethod = methodName === 'update' ? 'update' : 'updateAndCount';
     return {
       replacement: `${base}${whereChain}${proj.chains.join('')}.${targetMethod}(${data.valueText})`,
+      ...(methodName === 'update'
+        ? {
+            note: 'Prisma 8 returns null instead of throwing P2025 on update(); check error handling',
+          }
+        : {}),
     };
   }
 
@@ -682,7 +689,14 @@ function buildReplacement(
     const proj = buildProjectionChains(options);
     if ('skipReason' in proj) return proj;
     const targetMethod = methodName === 'delete' ? 'delete' : 'deleteAndCount';
-    return { replacement: `${base}${whereChain}${proj.chains.join('')}.${targetMethod}()` };
+    return {
+      replacement: `${base}${whereChain}${proj.chains.join('')}.${targetMethod}()`,
+      ...(methodName === 'delete'
+        ? {
+            note: 'Prisma 8 returns null instead of throwing P2025 on delete(); check error handling',
+          }
+        : {}),
+    };
   }
 
   if (methodName === 'count') {
@@ -796,8 +810,9 @@ function transformScopeCalls(
           manualReview,
         );
 
-        if (manualReview.length > reviewStart) {
-          const firstInnerReason = manualReview[reviewStart]?.reason ?? 'Unsupported inner query';
+        const innerSkips = manualReview.slice(reviewStart).filter((m) => m.kind !== 'note');
+        if (innerSkips.length > 0) {
+          const firstInnerReason = innerSkips[0]?.reason ?? 'Unsupported inner query';
           manualReview.length = reviewStart;
           body.replaceWithText(bodySnapshot);
           const { line, column } = sourceFile.getLineAndColumnAtPos(call.getStart());
@@ -876,6 +891,17 @@ function transformScopeCalls(
         snippet: getSnippet(call),
       });
       continue;
+    }
+
+    if (result.note) {
+      manualReview.push({
+        filePath: sourceFile.getFilePath(),
+        line,
+        column,
+        reason: result.note,
+        snippet: getSnippet(call),
+        kind: 'note',
+      });
     }
 
     call.replaceWithText(result.replacement);

@@ -82,8 +82,9 @@ export async function runAllQueries(
 `;
 
 const result = transformSource(prisma7Fixture, { filePath: 'fixture.ts' });
-if (result.manualReview.length > 0) {
-  console.error('Unexpected manualReview items:', result.manualReview);
+const skipped = result.manualReview.filter((m) => m.kind !== 'note');
+if (skipped.length > 0) {
+  console.error('Unexpected manualReview items:', skipped);
   process.exit(1);
 }
 if (result.transformedCount === 0) {

@@ -35,6 +35,6 @@ jobs:
           mkdir -p /tmp/prisma8-typecheck
           cd /tmp/prisma8-typecheck
           npm init -y >/dev/null
-          npm install --no-audit --no-fund @prisma/orm-postgres@latest typescript
+          npm install --no-audit --no-fund @prisma/orm-postgres@8.0.0-rc.28 typescript
           cd "$GITHUB_WORKSPACE"
           node scripts/verify-prisma8-types.mjs /tmp/prisma8-typecheck

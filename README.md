@@ -35,7 +35,7 @@ Prisma 8 replaces the Prisma 7 client API with a fluent query builder (`db.orm.p
 - **Dry-run by default:** Inspect line-by-line diffs before touching a single file.
 - **Safe over clever:** Queries that cannot be unambiguously rewritten (dynamic `where` objects, `AND`/`OR`/`NOT`, nested `select` relations, array `$transaction`) are left untouched and listed with `file:line:column` under **Manual Review Needed**.
 - **Schema-aware:** Reads `prisma/schema.prisma` automatically for exact model casing and `@@schema("...")` namespaces.
-- **Type-checked against Prisma 8:** Transformed output is verified in CI against `@prisma/orm-postgres` via `tsc --noEmit`.
+- **Type-checked against Prisma 8:** Transformed output is verified in CI against `@prisma/orm-postgres@8.0.0-rc.28` via `tsc --noEmit` (verified against Prisma `8.0.0-rc.28`).
 - **80% real-world coverage:** 64 of 80 queries auto-rewritten across 7 open-source TypeScript codebases.
 
 ## Requirements
@@ -100,6 +100,10 @@ npx prisma-v8-codemod src/ --client this.prisma --orm db.orm --schema app --writ
 | `prisma.$transaction(async (tx) => tx.user.create({ data }))` | `db.transaction(async (tx) => tx.orm.public.User.create(data))` |
 
 > **Note:** `count` is rewritten to `.aggregate((agg) => ({ total: agg.count() })).then((r) => r.total)` so the awaited return type stays a `number`.
+
+## Behavior Changes to Know About
+
+- **`update()` and `delete()` return `null` instead of throwing `P2025`:** In Prisma 7, `update({ where, data })` and `delete({ where })` throw a `P2025` error if no matching row exists. In Prisma 8, `.where(...).update(...)` and `.where(...).delete()` return `null` instead. `prisma-v8-codemod` rewrites these calls and logs a `P2025` warning in the **Manual Review Needed** report so you can double-check `try`/`catch` blocks or null handling.
 
 ## Safe Skips & Manual Review
 
