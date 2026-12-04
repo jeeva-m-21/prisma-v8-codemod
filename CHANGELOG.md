@@ -2,6 +2,17 @@
 
 All notable changes to `prisma-v8-codemod` are documented in this file.
 
+## [0.3.4] - 2026-12-04
+
+### Fixed
+- Preserve `{ count: number }` return shape for `createMany`, `updateMany`, and `deleteMany` via `.then((count) => ({ count }))`.
+- Flag `updateMany` and `deleteMany` without a non-empty `where` clause (Prisma 8 `updateAndCount()`/`deleteAndCount()` require `.where()`).
+- Flag nested relation writes (`create`, `connect`, etc.) and atomic numeric operators (`increment`, `decrement`, etc.) inside mutation `data` payloads.
+- Flag `findUnique` / `findUniqueOrThrow` with multiple `where` fields (extra non-unique filters are not supported by `whereUnique()`).
+- Split relation fields out of `select` into `.include(...)` when `schema.prisma` is loaded.
+- Prevent `$transaction` callback parameters named `prisma` from being rewritten as outer `db.orm` queries.
+- Flag optional chaining (`prisma?.user...`), negative `skip` values, and tagged-template raw SQL (`tx.$executeRaw\`...\``) inside transactions.
+
 ## [0.3.3] - 2026-12-04
 
 ### Added

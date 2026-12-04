@@ -73,11 +73,11 @@ describe('transformSource', () => {
       [
         `await db.orm.public.User.create({ name: "Ada" });`,
         `await db.orm.public.User.create(data);`,
-        `await db.orm.public.User.createAndCount([{ name: "Ada" }]);`,
+        `await db.orm.public.User.createAndCount([{ name: "Ada" }]).then((count) => ({ count }));`,
         `await db.orm.public.User.where({ id: 1 }).update({ name: "Grace" });`,
-        `await db.orm.public.User.where({ active: false }).updateAndCount({ archived: true });`,
+        `await db.orm.public.User.where({ active: false }).updateAndCount({ archived: true }).then((count) => ({ count }));`,
         `await db.orm.public.User.where({ id: 1 }).delete();`,
-        `await db.orm.public.User.where({ archived: true }).deleteAndCount();`,
+        `await db.orm.public.User.where({ archived: true }).deleteAndCount().then((count) => ({ count }));`,
         `await db.orm.public.User.aggregate((agg) => ({ total: agg.count() })).then((r) => r.total);`,
         `await db.orm.public.User.where({ active: true }).aggregate((agg) => ({ total: agg.count() })).then((r) => r.total);`,
         `await db.orm.public.User.upsert({ conflictOn: { email }, create: { email }, update: { name: "Ada" } });`,
@@ -303,5 +303,55 @@ describe('transformSource', () => {
     expect(res.manualReview.every((m) => m.kind === 'note' && m.reason.includes('P2025'))).toBe(
       true,
     );
+  });
+
+  it('handles red-team edge cases safely without silent wrong rewrites', () => {
+    const schema = `
+      model User {
+        id Int @id
+        email String @unique
+        posts Post[]
+      }
+      model Post {
+        id Int @id
+        author User @relation(fields: [authorId], references: [id])
+        authorId Int
+      }
+    `;
+    const models = parsePrismaSchema(schema);
+
+    // 1. select with relation splits into .select().include() when schema is known
+    const relSelect = transformSource(
+      `await prisma.user.findUnique({ where: { id: 1 }, select: { id: true, posts: true } });`,
+      { models },
+    );
+    expect(relSelect.code).toBe(
+      `await db.orm.public.User.whereUnique({ id: 1 }).select("id").include("posts").first();`,
+    );
+
+    // 2. $transaction callback param shadowing prisma
+    const txShadow = transformSource(
+      `await prisma.$transaction(async (prisma) => prisma.user.findMany());`,
+    );
+    expect(txShadow.changed).toBe(true);
+    expect(txShadow.code).toBe(
+      `await db.transaction(async (prisma) => prisma.orm.public.User.all());`,
+    );
+
+    // 3. Flagged unsafe patterns
+    const unsafe = [
+      `await prisma.user.deleteMany();`,
+      `await prisma.user.updateMany({ data: { name: 'All' } });`,
+      `await prisma.user.create({ data: { email: 'a@b.com', posts: { create: [{ title: 'Hi' }] } } });`,
+      `await prisma.user.update({ where: { id: 1 }, data: { age: { increment: 1 } } });`,
+      `await prisma.user.findUnique({ where: { email, deletedAt: null } });`,
+      `await prisma?.user.findMany();`,
+      `await prisma.user.findMany({ skip: -5 });`,
+      `await prisma.$transaction(async (tx) => { await tx.$executeRaw\`DELETE FROM "User"\`; return tx.user.findMany(); });`,
+    ].join('\n');
+
+    const unsafeRes = transformSource(unsafe);
+    expect(unsafeRes.changed).toBe(false);
+    expect(unsafeRes.manualReview).toHaveLength(8);
   });
 });

@@ -34,7 +34,7 @@ export async function runAllQueries(
     data: { id: 1, email, age: 20, active: true },
     select: { id: true, email: true },
   });
-  const createdCount: number = await prisma.user.createMany({
+  const createdCount: { count: number } = await prisma.user.createMany({
     data: [{ id: 2, email: 'c@d.com', age: 25, active: true }],
   });
   const updated = await prisma.user.update({
@@ -42,7 +42,7 @@ export async function runAllQueries(
     data: { name },
     select: { id: true, name: true },
   });
-  const updatedCount: number = await prisma.user.updateMany({
+  const updatedCount: { count: number } = await prisma.user.updateMany({
     where: { active: false },
     data: { active: true },
   });
@@ -50,7 +50,7 @@ export async function runAllQueries(
     where: { id: 1 },
     select: { id: true },
   });
-  const deletedCount: number = await prisma.user.deleteMany({
+  const deletedCount: { count: number } = await prisma.user.deleteMany({
     where: { active: false },
   });
   const total: number = await prisma.user.count({ where: { active: true } });

@@ -319,8 +319,33 @@ function isSafePrimitiveCall(node: Node): boolean {
   return Node.isIdentifier(expr) && PRIMITIVE_CONVERSION_CALLEES.has(expr.getText());
 }
 
+function formatProjectionChain(
+  optionName: 'select' | 'include',
+  fields: string[],
+  relationFields?: Set<string>,
+): string {
+  if (optionName === 'select' && relationFields && relationFields.size > 0) {
+    const scalar: string[] = [];
+    const relations: string[] = [];
+    for (const rawQuoted of fields) {
+      const name = JSON.parse(rawQuoted) as string;
+      if (relationFields.has(name)) {
+        relations.push(rawQuoted);
+      } else {
+        scalar.push(rawQuoted);
+      }
+    }
+    const chains: string[] = [];
+    if (scalar.length > 0) chains.push(`.select(${scalar.join(', ')})`);
+    if (relations.length > 0) chains.push(`.include(${relations.join(', ')})`);
+    return chains.join('');
+  }
+  return `.${optionName}(${fields.join(', ')})`;
+}
+
 function buildProjectionChains(
   options: Map<string, { node: Node; valueText: string }>,
+  relationFields?: Set<string>,
 ): { chains: string[] } | { skipReason: string } {
   const chains: string[] = [];
   for (const key of ['select', 'include'] as const) {
@@ -328,14 +353,15 @@ function buildProjectionChains(
     if (!opt) continue;
     const res = extractSimpleTrueFields(opt.node, key);
     if ('skipReason' in res) return res;
-    chains.push(`.${key}(${res.fields.join(', ')})`);
+    chains.push(formatProjectionChain(key, res.fields, relationFields));
   }
   return { chains };
 }
 
-function isInsideFlaggedTransaction(node: Node, clientName: string): boolean {
+function isInsideClientTransaction(node: Node, clientName: string, root: Node): boolean {
+  if (node === root) return false;
   let current = node.getParent();
-  while (current) {
+  while (current && current !== root) {
     if (Node.isCallExpression(current)) {
       const expr = current.getExpression();
       if (
@@ -343,15 +369,7 @@ function isInsideFlaggedTransaction(node: Node, clientName: string): boolean {
         expr.getName() === '$transaction' &&
         normalizeExprText(expr.getExpression().getText()) === clientName
       ) {
-        const args = current.getArguments();
-        const firstArg = args[0];
-        const isCallback =
-          args.length === 1 &&
-          firstArg &&
-          (Node.isArrowFunction(firstArg) || Node.isFunctionExpression(firstArg));
-        if (!isCallback) {
-          return true;
-        }
+        return true;
       }
     }
     current = current.getParent();
@@ -495,11 +513,61 @@ function isNegativeExpression(node: Node): boolean {
   return Node.isNumericLiteral(node) && Number(node.getLiteralValue()) < 0;
 }
 
+const NESTED_WRITE_OR_ATOMIC_KEYS = new Set([
+  'create',
+  'createMany',
+  'connect',
+  'connectOrCreate',
+  'set',
+  'disconnect',
+  'update',
+  'upsert',
+  'delete',
+  'deleteMany',
+  'updateMany',
+  'increment',
+  'decrement',
+  'multiply',
+  'divide',
+  'push',
+]);
+
+function validateMutationData(node: Node, context: string): string | undefined {
+  if (Node.isArrayLiteralExpression(node)) {
+    for (const el of node.getElements()) {
+      const err = validateMutationData(el, context);
+      if (err) return err;
+    }
+    return undefined;
+  }
+  if (!Node.isObjectLiteralExpression(node)) {
+    return undefined;
+  }
+  for (const prop of node.getProperties()) {
+    if (!Node.isPropertyAssignment(prop) || Node.isComputedPropertyName(prop.getNameNode())) {
+      continue;
+    }
+    const init = prop.getInitializer();
+    if (!init || !Node.isObjectLiteralExpression(init)) continue;
+    for (const nestedProp of init.getProperties()) {
+      if (!Node.isPropertyAssignment(nestedProp) && !Node.isShorthandPropertyAssignment(nestedProp)) {
+        continue;
+      }
+      const nestedName = nestedProp.getName();
+      if (NESTED_WRITE_OR_ATOMIC_KEYS.has(nestedName)) {
+        return `Nested relation write or atomic operator "${nestedName}" in "${context}.${prop.getName()}" requires manual review`;
+      }
+    }
+  }
+  return undefined;
+}
+
 function buildReplacement(
   base: string,
   modelName: string,
   methodName: string,
   args: Node[],
+  relationFields?: Set<string>,
 ): { replacement: string; note?: string } | { skipReason: string } {
   if (args.length > 1) {
     return { skipReason: `Expected at most 1 argument for "${methodName}", got ${args.length}` };
@@ -512,7 +580,11 @@ function buildReplacement(
     if (methodName === 'count') {
       return { replacement: `${base}.aggregate((agg) => ({ total: agg.count() })).then((r) => r.total)` };
     }
-    if (methodName === 'deleteMany') return { replacement: `${base}.deleteAndCount()` };
+    if (methodName === 'deleteMany') {
+      return {
+        skipReason: `Method "deleteMany" without "where" requires manual review (Prisma 8 deleteAndCount() requires .where())`,
+      };
+    }
     return { skipReason: `Method "${methodName}" called without arguments requires manual review` };
   }
 
@@ -550,6 +622,16 @@ function buildReplacement(
     const whereOpt = options.get('where');
     const whereChains: string[] = [];
     if (whereOpt) {
+      if (isUnique) {
+        if (
+          !Node.isObjectLiteralExpression(whereOpt.node) ||
+          whereOpt.node.getProperties().length !== 1
+        ) {
+          return {
+            skipReason: `Method "${methodName}" with multiple or non-literal "where" fields requires manual review (Prisma 8 whereUnique() only accepts a single unique constraint)`,
+          };
+        }
+      }
       const res = buildWhereChains(whereOpt.node, paramName, !isUnique);
       if ('skipReason' in res) return res;
       whereChains.push(...res.chains);
@@ -567,7 +649,7 @@ function buildReplacement(
       } else if (key === 'select' || key === 'include') {
         const res = extractSimpleTrueFields(opt.node, key);
         if ('skipReason' in res) return res;
-        parts.push(`.${key}(${res.fields.join(', ')})`);
+        parts.push(formatProjectionChain(key, res.fields, relationFields));
       } else if (key === 'orderBy') {
         const res = extractSingleOrderBy(opt.node, paramName);
         if ('skipReason' in res) return res;
@@ -585,6 +667,11 @@ function buildReplacement(
         }
         parts.push(`.limit(${opt.valueText})`);
       } else if (key === 'skip') {
+        if (isNegativeExpression(opt.node)) {
+          return {
+            skipReason: `Negative "skip" is not supported by Prisma 8 offset() and requires manual review`,
+          };
+        }
         parts.push(`.offset(${opt.valueText})`);
       }
     }
@@ -609,7 +696,9 @@ function buildReplacement(
     if (!data) {
       return { skipReason: `Method "create" without "data" requires manual review` };
     }
-    const proj = buildProjectionChains(options);
+    const dataErr = validateMutationData(data.node, 'data');
+    if (dataErr) return { skipReason: dataErr };
+    const proj = buildProjectionChains(options, relationFields);
     if ('skipReason' in proj) return proj;
     return { replacement: `${base}${proj.chains.join('')}.create(${data.valueText})` };
   }
@@ -624,7 +713,9 @@ function buildReplacement(
     if (!data) {
       return { skipReason: `Method "createMany" without "data" requires manual review` };
     }
-    return { replacement: `${base}.createAndCount(${data.valueText})` };
+    const dataErr = validateMutationData(data.node, 'data');
+    if (dataErr) return { skipReason: dataErr };
+    return { replacement: `${base}.createAndCount(${data.valueText}).then((count) => ({ count }))` };
   }
 
   if (methodName === 'update' || methodName === 'updateMany') {
@@ -639,30 +730,34 @@ function buildReplacement(
     }
     const where = options.get('where');
     const data = options.get('data');
-    if (!data || (methodName === 'update' && !where)) {
+    if (!data || !where) {
       return {
         skipReason:
           methodName === 'update'
             ? `Method "update" requires both "where" and "data"`
-            : `Method "updateMany" requires "data"`,
+            : `Method "updateMany" without "where" requires manual review (Prisma 8 updateAndCount() requires .where())`,
       };
     }
-    let whereChain = '';
-    if (where) {
-      const res = buildWhereChains(where.node, paramName, true);
-      if ('skipReason' in res) return res;
-      whereChain = res.chains.join('');
+    const dataErr = validateMutationData(data.node, 'data');
+    if (dataErr) return { skipReason: dataErr };
+    const res = buildWhereChains(where.node, paramName, true);
+    if ('skipReason' in res) return res;
+    const whereChain = res.chains.join('');
+    if (methodName === 'updateMany' && whereChain === '') {
+      return {
+        skipReason: `Method "updateMany" with empty "where" requires manual review (Prisma 8 updateAndCount() requires .where())`,
+      };
     }
-    const proj = buildProjectionChains(options);
+    const proj = buildProjectionChains(options, relationFields);
     if ('skipReason' in proj) return proj;
-    const targetMethod = methodName === 'update' ? 'update' : 'updateAndCount';
+    if (methodName === 'updateMany') {
+      return {
+        replacement: `${base}${whereChain}.updateAndCount(${data.valueText}).then((count) => ({ count }))`,
+      };
+    }
     return {
-      replacement: `${base}${whereChain}${proj.chains.join('')}.${targetMethod}(${data.valueText})`,
-      ...(methodName === 'update'
-        ? {
-            note: 'Prisma 8 returns null instead of throwing P2025 on update(); check error handling',
-          }
-        : {}),
+      replacement: `${base}${whereChain}${proj.chains.join('')}.update(${data.valueText})`,
+      note: 'Prisma 8 returns null instead of throwing P2025 on update(); check error handling',
     };
   }
 
@@ -677,25 +772,32 @@ function buildReplacement(
       }
     }
     const where = options.get('where');
-    if (methodName === 'delete' && !where) {
-      return { skipReason: `Method "delete" requires "where"` };
+    if (!where) {
+      return {
+        skipReason:
+          methodName === 'delete'
+            ? `Method "delete" requires "where"`
+            : `Method "deleteMany" without "where" requires manual review (Prisma 8 deleteAndCount() requires .where())`,
+      };
     }
-    let whereChain = '';
-    if (where) {
-      const res = buildWhereChains(where.node, paramName, true);
-      if ('skipReason' in res) return res;
-      whereChain = res.chains.join('');
+    const res = buildWhereChains(where.node, paramName, true);
+    if ('skipReason' in res) return res;
+    const whereChain = res.chains.join('');
+    if (methodName === 'deleteMany' && whereChain === '') {
+      return {
+        skipReason: `Method "deleteMany" with empty "where" requires manual review (Prisma 8 deleteAndCount() requires .where())`,
+      };
     }
-    const proj = buildProjectionChains(options);
+    const proj = buildProjectionChains(options, relationFields);
     if ('skipReason' in proj) return proj;
-    const targetMethod = methodName === 'delete' ? 'delete' : 'deleteAndCount';
+    if (methodName === 'deleteMany') {
+      return {
+        replacement: `${base}${whereChain}.deleteAndCount().then((count) => ({ count }))`,
+      };
+    }
     return {
-      replacement: `${base}${whereChain}${proj.chains.join('')}.${targetMethod}()`,
-      ...(methodName === 'delete'
-        ? {
-            note: 'Prisma 8 returns null instead of throwing P2025 on delete(); check error handling',
-          }
-        : {}),
+      replacement: `${base}${whereChain}${proj.chains.join('')}.delete()`,
+      note: 'Prisma 8 returns null instead of throwing P2025 on delete(); check error handling',
     };
   }
 
@@ -733,6 +835,10 @@ function buildReplacement(
     if ('skipReason' in upsertWhereRes) {
       return { skipReason: upsertWhereRes.skipReason };
     }
+    const createErr = validateMutationData(create.node, 'create');
+    if (createErr) return { skipReason: createErr };
+    const updateErr = validateMutationData(update.node, 'update');
+    if (updateErr) return { skipReason: updateErr };
     return {
       replacement: `${base}.upsert({ conflictOn: ${where.valueText}, ${formatObjectField('create', create)}, ${formatObjectField('update', update)} })`,
     };
@@ -753,12 +859,39 @@ function transformScopeCalls(
   const { ormName, schemaName: defaultSchema, models } = options;
 
   let transformedCount = 0;
-  const calls = root.getDescendantsOfKind(SyntaxKind.CallExpression);
+
+  // Flag tagged-template raw SQL calls (e.g. prisma.$executeRaw`...`, tx.$queryRaw`...`)
+  const taggedTemplates = [
+    ...(Node.isTaggedTemplateExpression(root) ? [root] : []),
+    ...root.getDescendantsOfKind(SyntaxKind.TaggedTemplateExpression),
+  ];
+  for (const tpl of taggedTemplates) {
+    if (isInsideClientTransaction(tpl, clientName, root)) continue;
+    const tag = tpl.getTag();
+    if (!Node.isPropertyAccessExpression(tag)) continue;
+    const tagReceiver = normalizeExprText(tag.getExpression().getText());
+    const tagMethod = tag.getName();
+    if (tagReceiver === clientName && CLIENT_SPECIAL_METHODS.has(tagMethod)) {
+      const { line, column } = sourceFile.getLineAndColumnAtPos(tpl.getStart());
+      manualReview.push({
+        filePath: sourceFile.getFilePath(),
+        line,
+        column,
+        reason: `Client method "${tagMethod}" requires manual migration`,
+        snippet: getSnippet(tpl),
+      });
+    }
+  }
+
+  const calls = [
+    ...(Node.isCallExpression(root) ? [root] : []),
+    ...root.getDescendantsOfKind(SyntaxKind.CallExpression),
+  ];
 
   for (let i = calls.length - 1; i >= 0; i--) {
     const call = calls[i];
     if (!call || call.wasForgotten()) continue;
-    if (isInsideFlaggedTransaction(call, clientName)) continue;
+    if (isInsideClientTransaction(call, clientName, root)) continue;
 
     const expr = call.getExpression();
     if (!Node.isPropertyAccessExpression(expr)) continue;
@@ -865,6 +998,17 @@ function transformScopeCalls(
     const delegateName = modelAccess.getName();
     const { line, column } = sourceFile.getLineAndColumnAtPos(call.getStart());
 
+    if (expr.hasQuestionDotToken() || modelAccess.hasQuestionDotToken()) {
+      manualReview.push({
+        filePath: sourceFile.getFilePath(),
+        line,
+        column,
+        reason: `Optional chaining on "${clientName}.${delegateName}.${methodName}" requires manual review`,
+        snippet: getSnippet(call),
+      });
+      continue;
+    }
+
     if (!SUPPORTED_MODEL_METHODS.has(methodName)) {
       manualReview.push({
         filePath: sourceFile.getFilePath(),
@@ -881,7 +1025,13 @@ function transformScopeCalls(
     const schema = modelInfo?.schema ?? defaultSchema;
     const base = `${ormName}.${schema}.${modelName}`;
 
-    const result = buildReplacement(base, modelName, methodName, call.getArguments());
+    const result = buildReplacement(
+      base,
+      modelName,
+      methodName,
+      call.getArguments(),
+      modelInfo?.relationFields,
+    );
     if ('skipReason' in result) {
       manualReview.push({
         filePath: sourceFile.getFilePath(),
