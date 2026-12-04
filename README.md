@@ -1,10 +1,40 @@
 # prisma-v8-codemod
 
-An AST-based TypeScript codemod (powered by `ts-morph`) that migrates Prisma 7 queries (`prisma.<model>.<method>(...)`) to Prisma 8's fluent ORM API (`db.orm.<schema>.<Model>...`), file-by-file or route-by-route.
+[![npm version](https://img.shields.io/npm/v/prisma-v8-codemod.svg)](https://www.npmjs.com/package/prisma-v8-codemod)
+[![CI](https://github.com/jeeva-m-21/prisma-v8-codemod/actions/workflows/ci.yml/badge.svg)](https://github.com/jeeva-m-21/prisma-v8-codemod/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
+[![Node.js >= 20](https://img.shields.io/badge/node-%3E%3D20.0.0-brightgreen.svg)](https://nodejs.org/)
 
-## Why
+An AST-based TypeScript codemod (powered by [`ts-morph`](https://ts-morph.com/)) that migrates Prisma 7 queries (`prisma.<model>.<method>(...)`) to Prisma 8's fluent ORM API (`db.orm.<schema>.<Model>...`), file-by-file or route-by-route.
 
-Prisma 8 introduces a fluent query builder API (`db.orm.public.User.where(...).all()`). Upgrading a codebase means rewriting queries across routes and services. `prisma-v8-codemod` automates the mechanical rewrites safely using the TypeScript AST and flags non-trivial queries (operator `where` filters, nested `select`/`include`, array `$transaction`, `$queryRaw`, spread arguments) in a **Manual Review Needed** report instead of emitting broken code.
+```ts
+// Before (Prisma 7)
+const users = await prisma.user.findMany({
+  where: { active: true, age: { gt: 18 } },
+  select: { id: true, email: true },
+  orderBy: { createdAt: 'desc' },
+  take: 10,
+});
+
+// After (Prisma 8)
+const users = await db.orm.public.User
+  .where({ active: true })
+  .where((u) => u.age.gt(18))
+  .select('id', 'email')
+  .orderBy((u) => u.createdAt.desc())
+  .limit(10)
+  .all();
+```
+
+## Why `prisma-v8-codemod`?
+
+Prisma 8 replaces the Prisma 7 client API with a fluent query builder (`db.orm.public.User.where(...).all()`). Manually rewriting queries across dozens of routes and services is tedious and error-prone.
+
+- **Dry-run by default:** Inspect line-by-line diffs before touching a single file.
+- **Safe over clever:** Queries that cannot be unambiguously rewritten (dynamic `where` objects, `AND`/`OR`/`NOT`, nested `select` relations, array `$transaction`) are left untouched and listed with `file:line:column` under **Manual Review Needed**.
+- **Schema-aware:** Reads `prisma/schema.prisma` automatically for exact model casing and `@@schema("...")` namespaces.
+- **Type-checked against Prisma 8:** Transformed output is verified in CI against `@prisma/orm-postgres` via `tsc --noEmit`.
+- **80% real-world coverage:** 64 of 80 queries auto-rewritten across 7 open-source TypeScript codebases.
 
 ## Requirements
 
@@ -12,16 +42,22 @@ Prisma 8 introduces a fluent query builder API (`db.orm.public.User.where(...).a
 
 ## Quick Start
 
-Preview changes (dry-run by default):
+Preview diffs without modifying files (dry-run is the default):
 
 ```bash
 npx prisma-v8-codemod src/
 ```
 
-Apply changes in-place to a specific route or directory:
+Apply transformations in-place to a single route or directory:
 
 ```bash
 npx prisma-v8-codemod src/routes/users.ts --write
+```
+
+Custom client expression and schema namespace:
+
+```bash
+npx prisma-v8-codemod src/ --client this.prisma --orm db.orm --schema app --write
 ```
 
 ## CLI Options
@@ -71,23 +107,6 @@ Any call that cannot be unambiguously rewritten is left untouched and reported w
 - Array `$transaction([...])` and raw SQL methods (`$queryRaw`, `$executeRaw`, etc.)
 - Unsupported model methods (`aggregate`, `groupBy`, etc.)
 
-## Programmatic API
-
-```ts
-import { transformSource, parsePrismaSchema } from 'prisma-v8-codemod';
-
-const models = parsePrismaSchema(schemaText);
-const result = transformSource(sourceCode, {
-  clientName: 'prisma',
-  ormName: 'db.orm',
-  schemaName: 'public',
-  models,
-});
-
-console.log(result.code);
-console.log(result.manualReview);
-```
-
 ## Real-World Benchmark
 
 Dry-run results across 7 open-source Prisma TypeScript codebases (excluding lifecycle calls like `prisma.$disconnect()`):
@@ -105,12 +124,33 @@ Dry-run results across 7 open-source Prisma TypeScript codebases (excluding life
 
 Remaining manual-review items are intentionally conservative: spread `where` objects (`...or`), dynamic `where` variables, nested `select` relations, and `cursor` pagination.
 
-Transformed output is also type-checked in CI (`scripts/verify-prisma8-types.mjs`) against `@prisma/orm-postgres` (`tsc --noEmit`).
+Transformed output is also type-checked in CI ([`scripts/verify-prisma8-types.mjs`](./scripts/verify-prisma8-types.mjs)) against `@prisma/orm-postgres` (`tsc --noEmit`).
+
+## Programmatic API
+
+```ts
+import { transformSource, parsePrismaSchema } from 'prisma-v8-codemod';
+
+const models = parsePrismaSchema(schemaText);
+const result = transformSource(sourceCode, {
+  clientName: 'prisma',
+  ormName: 'db.orm',
+  schemaName: 'public',
+  models,
+});
+
+console.log(result.code);
+console.log(result.manualReview);
+```
 
 ## AI Agent Integration
 
 This package ships a [`SKILL.md`](./SKILL.md) file for coding agents to run `prisma-v8-codemod` and resolve `Manual Review Needed` items systematically.
 
+## Contributing
+
+Contributions are welcome! Please read [CONTRIBUTING.md](./CONTRIBUTING.md) before opening a pull request, and check [SECURITY.md](./SECURITY.md) for reporting security issues.
+
 ## License
 
-MIT
+[MIT](./LICENSE)
