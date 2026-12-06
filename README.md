@@ -73,6 +73,7 @@ npx prisma-v8-codemod src/ --client this.prisma --orm db.orm --schema app --writ
 | `--dry` | `true` (unless `--write`) | Print line-by-line diffs without modifying files |
 | `--write`, `-w` | `false` | Write transformed files to disk |
 | `--fail-on-review` | `false` | Exit with code `1` if any queries require manual review |
+| `--or-throw` | `false` | Wrap single-row `update`/`delete` calls with an inserted `orThrow()` helper that throws `NotFoundError` on `null` |
 | `--client <expr>` | `prisma` | Prisma 7 client identifier or member expression (e.g. `ctx.prisma`) |
 | `--orm <expr>` | `db.orm` | Prisma 8 ORM root expression |
 | `--schema <name>` | `public` | Default database schema namespace |
@@ -109,6 +110,26 @@ npx prisma-v8-codemod src/ --client this.prisma --orm db.orm --schema app --writ
 - **`update()` / `updateFirst()` and `delete()` / `deleteFirst()` return `null` instead of throwing `P2025`:** In Prisma 7, `update({ where, data })` and `delete({ where })` throw a `P2025` error if no matching row exists. In Prisma 8 (`rc.28`: `.update()` / `.delete()`, `>= 8.0.1-dev`: `.updateFirst()` / `.deleteFirst()`), they return `null` instead. `prisma-v8-codemod` rewrites these calls and logs a `P2025` warning in the **Manual Review Needed** report so you can double-check `try`/`catch` blocks or null handling.
 - **`whereUnique()` runtime strictness (`ORM.ARGUMENT_INVALID`):** In Prisma 8, `.whereUnique(...)` validates its argument at runtime and throws `ORM.ARGUMENT_INVALID` if any key field is `null`/`undefined` or only a partial composite unique key is passed. `prisma-v8-codemod` flags explicit `null`/`undefined` fallbacks and multi-field `where` objects on `findUnique`/`findUniqueOrThrow` for manual review.
 
+## Error handling in Prisma 8
+
+Prisma's **ADR 305** replaces Prisma 7's numbered error codes (`P2002`, `P2025`, ...) and `PrismaClientKnownRequestError` / `PrismaClientValidationError` / `PrismaClientUnknownRequestError` classes with structured error envelopes and dotted codes. Prisma 8 also has no `updateOrThrow` or `deleteOrThrow` methods — single-row updates and deletes return `Row | null`.
+
+`prisma-v8-codemod` never synthesizes fake `P2025` or `PrismaClientKnownRequestError` objects, because doing so would silently mask real runtime differences. Instead:
+
+- **Automatic legacy error scan:** Every `.code === "P20xx"` check, `switch (e.code)` case, `instanceof PrismaClient*Error` check, and `@prisma/client` error class import is flagged in **Manual Review Needed** (even in files with no rewritten queries).
+- **Opt-in `--or-throw` helper:** Passing `--or-throw` wraps each rewritten single-row `update`/`delete` (or `updateFirst`/`deleteFirst`) in `orThrow(...)` and inserts this helper once per modified file:
+
+```ts
+class NotFoundError extends Error {}
+async function orThrow<T>(result: Promise<T | null>, message = "Record not found"): Promise<T> {
+  const row = await result;
+  if (row === null) throw new NotFoundError(message);
+  return row;
+}
+```
+
+If a file already defines a different top-level `orThrow`, the codemod skips wrapping in that file and flags the conflict for manual review.
+
 ## Safe Skips & Manual Review
 
 Any call that cannot be unambiguously rewritten is left untouched and reported with `file:line:column`:
@@ -119,6 +140,8 @@ Any call that cannot be unambiguously rewritten is left untouched and reported w
 - Spread or non-literal query option arguments (`findMany({ ...opts })`, `findMany(opts)`)
 - Array `$transaction([...])` and raw SQL methods (`$queryRaw`, `$executeRaw`, etc.)
 - Unsupported model methods (`aggregate`, `groupBy`, etc.)
+- Legacy Prisma 7 error handling (`P20xx` `.code` checks, `instanceof PrismaClient*Error`, and error class imports)
+- `try` blocks wrapping multiple rewritten writes whose `catch` inspects legacy Prisma 7 errors (the writes are still rewritten, and the `catch` is flagged because the codemod cannot tell which write the not-found branch was meant for)
 
 ## Real-World Benchmark
 

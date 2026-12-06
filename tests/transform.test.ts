@@ -1,3 +1,5 @@
+import vm from 'node:vm';
+import ts from 'typescript';
 import { describe, expect, it } from 'vitest';
 import { parsePrismaSchema, transformSource } from '../src/index.js';
 
@@ -383,5 +385,170 @@ describe('transformSource', () => {
     expect(nullableUnique.manualReview).toHaveLength(2);
     expect(nullableUnique.manualReview[0]?.reason).toContain('ORM.ARGUMENT_INVALID');
     expect(nullableUnique.manualReview[1]?.reason).toContain('ORM.ARGUMENT_INVALID');
+  });
+
+  it('flags legacy Prisma error handling (P20xx codes, instanceof, imports) even without rewritten queries', () => {
+    const input = [
+      `import { Prisma, PrismaClientKnownRequestError } from '@prisma/client';`,
+      `import { PrismaClientValidationError } from '@prisma/client/runtime/library';`,
+      `export function handleError(err: unknown) {`,
+      `  if (err instanceof Prisma.PrismaClientKnownRequestError && err.code === 'P2025') return null;`,
+      `  if (err instanceof PrismaClientKnownRequestError && err.code !== "P2002") return null;`,
+      `  if (err instanceof PrismaClientUnknownRequestError) return null;`,
+      `  if (err instanceof PrismaClientValidationError) return null;`,
+      `  if ((err as any)?.code === 'P2003') return null;`,
+      `  switch ((err as any).code) {`,
+      `    case 'P2025':`,
+      `      return 'not-found';`,
+      `  }`,
+      `  return 'other';`,
+      `}`,
+    ].join('\n');
+
+    const res = transformSource(input);
+    expect(res.changed).toBe(false);
+    expect(res.transformedCount).toBe(0);
+    expect(res.code).toBe(input);
+    expect(res.manualReview).toHaveLength(10);
+    expect(
+      res.manualReview.every(
+        (m) =>
+          m.kind !== 'note' &&
+          m.reason ===
+            'Prisma 8 has no P20xx error codes or PrismaClient*Error classes (ADR 305); this error handling will no longer match',
+      ),
+    ).toBe(true);
+  });
+
+  it('flags try-blocks wrapping multiple rewritten writes when catch inspects legacy Prisma errors', () => {
+    const input = `
+      async function transfer() {
+        try {
+          await prisma.user.update({ where: { id: 1 }, data: { name: 'A' } });
+          await prisma.post.delete({ where: { id: 2 } });
+        } catch (e: any) {
+          if (e.code === 'P2025') return null;
+          throw e;
+        }
+      }
+    `;
+    const res = transformSource(input);
+    expect(res.changed).toBe(true);
+    expect(res.transformedCount).toBe(2);
+    expect(res.code).toContain(`db.orm.public.User.where({ id: 1 }).update({ name: 'A' })`);
+    expect(res.code).toContain(`db.orm.public.Post.where({ id: 2 }).delete()`);
+
+    const multiWriteItems = res.manualReview.filter((m) =>
+      m.reason.includes("the codemod can't tell which result the not-found branch was meant for"),
+    );
+    expect(multiWriteItems).toHaveLength(1);
+    expect(multiWriteItems[0]?.reason).toBe(
+      `catch block covers 2 writes; the codemod can't tell which result the not-found branch was meant for`,
+    );
+  });
+
+  it('supports --or-throw for rc.28 and 8.0.1-dev, inserts helper once, and flags conflicting orThrow', () => {
+    const input = [
+      `import { db } from './db';`,
+      `async function run() {`,
+      `  try {`,
+      `    const a = await prisma.user.update({ where: { id: 1 }, data: { name: 'Ada' } });`,
+      `    const b = await prisma.user.delete({ where: { id: 2 } });`,
+      `    return { a, b };`,
+      `  } catch (e: any) {`,
+      `    if (e.code === 'P2025') return null;`,
+      `    throw e;`,
+      `  }`,
+      `}`,
+    ].join('\n');
+
+    const rc28Res = transformSource(input, { orThrow: true });
+    expect(rc28Res.changed).toBe(true);
+    expect(rc28Res.code).toContain(`orThrow(db.orm.public.User.where({ id: 1 }).update({ name: 'Ada' }))`);
+    expect(rc28Res.code).toContain(`orThrow(db.orm.public.User.where({ id: 2 }).delete())`);
+    expect(rc28Res.code.match(/class NotFoundError extends Error \{\}/g)).toHaveLength(1);
+    expect(rc28Res.code.match(/async function orThrow<T>/g)).toHaveLength(1);
+    expect(rc28Res.code.indexOf(`import { db } from './db';`)).toBeLessThan(
+      rc28Res.code.indexOf('class NotFoundError extends Error {}'),
+    );
+    const notes = rc28Res.manualReview.filter((m) => m.kind === 'note');
+    expect(notes).toHaveLength(2);
+    expect(notes.every((n) => n.reason.includes('NotFoundError') && !n.reason.includes('returns null'))).toBe(true);
+    expect(rc28Res.manualReview.some((m) => m.reason.includes('ADR 305'))).toBe(true);
+
+    const devRes = transformSource(input, { orThrow: true, target: '8.0.1-dev' });
+    expect(devRes.code).toContain(`orThrow(db.orm.public.User.where({ id: 1 }).updateFirst({ name: 'Ada' }))`);
+    expect(devRes.code).toContain(`orThrow(db.orm.public.User.where({ id: 2 }).deleteFirst())`);
+
+    const conflictInput = [
+      `function orThrow<T>(v: T): T { return v; }`,
+      `await prisma.user.update({ where: { id: 1 }, data: { name: 'Ada' } });`,
+    ].join('\n');
+    const conflictRes = transformSource(conflictInput, { orThrow: true });
+    expect(conflictRes.changed).toBe(true);
+    expect(conflictRes.code).toContain(`db.orm.public.User.where({ id: 1 }).update({ name: 'Ada' })`);
+    expect(conflictRes.code).not.toContain(`orThrow(db.orm`);
+    expect(conflictRes.code).not.toContain(`class NotFoundError`);
+    expect(conflictRes.manualReview.some((m) => m.reason.includes('conflicts with --or-throw'))).toBe(true);
+  });
+
+  it('keeps default mode output unchanged (snapshot)', () => {
+    const fixture = [
+      `import { db } from './db';`,
+      `export async function updateUser(id: number, name: string) {`,
+      `  const updated = await prisma.user.update({ where: { id }, data: { name } });`,
+      `  const deleted = await prisma.user.delete({ where: { id } });`,
+      `  return { updated, deleted };`,
+      `}`,
+    ].join('\n');
+
+    const res = transformSource(fixture);
+    expect(res.code).toMatchInlineSnapshot(`
+      "import { db } from './db';
+      export async function updateUser(id: number, name: string) {
+        const updated = await db.orm.public.User.where({ id }).update({ name });
+        const deleted = await db.orm.public.User.where({ id }).delete();
+        return { updated, deleted };
+      }"
+    `);
+  });
+
+  it('handles returned row, null, and rejected write outcomes at runtime under --or-throw', async () => {
+    const fixture = `
+      export async function updateWithOutcome(mode: 'row' | 'null' | 'reject') {
+        const res = await prisma.user.update({ where: { id: 1 }, data: { name: mode } });
+        return res;
+      }
+    `;
+    const transformed = transformSource(fixture, { orThrow: true });
+
+    // Replace the Prisma 8 call with a stubbed promise returning row / null / rejection
+    const stubbedTs = transformed.code.replace(
+      /db\.orm\.public\.User\.where\(\{ id: 1 \}\)\.update\(\{ name: mode \}\)/,
+      `stubUpdate(mode)`,
+    );
+    const js = ts.transpileModule(stubbedTs, {
+      compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
+    }).outputText;
+
+    const moduleExports: Record<string, unknown> = {};
+    const customErr = new Error('connection lost');
+    const stubUpdate = (mode: 'row' | 'null' | 'reject') => {
+      if (mode === 'row') return Promise.resolve({ id: 1, name: 'row' });
+      if (mode === 'null') return Promise.resolve(null);
+      return Promise.reject(customErr);
+    };
+
+    vm.runInNewContext(js, { exports: moduleExports, stubUpdate, Error, Promise });
+    const updateWithOutcome = moduleExports.updateWithOutcome as (
+      mode: 'row' | 'null' | 'reject',
+    ) => Promise<unknown>;
+
+    await expect(updateWithOutcome('row')).resolves.toEqual({ id: 1, name: 'row' });
+    await expect(updateWithOutcome('null')).rejects.toThrow('Record not found');
+    await expect(updateWithOutcome('null')).rejects.toSatisfy(
+      (err: unknown) => err instanceof Error && err.constructor.name === 'NotFoundError',
+    );
+    await expect(updateWithOutcome('reject')).rejects.toBe(customErr);
   });
 });

@@ -81,6 +81,27 @@ export async function runAllQueries(
 }
 `;
 
+const orThrowFixture = `
+import { strict as assert } from 'node:assert';
+
+export async function runOrThrowQueries(id: number, name: string) {
+  const updated = await prisma.user.update({
+    where: { id },
+    data: { name },
+  });
+  const updatedSelected = await prisma.user.update({
+    where: { id },
+    data: { name },
+    select: { id: true, name: true },
+  });
+  const deleted = await prisma.user.delete({
+    where: { id },
+  });
+  assert.ok(updated);
+  return { updated, updatedSelected, deleted };
+}
+`;
+
 const result = transformSource(prisma7Fixture, { filePath: 'fixture.ts' });
 const skipped = result.manualReview.filter((m) => m.kind !== 'note');
 if (skipped.length > 0) {
@@ -92,7 +113,21 @@ if (result.transformedCount === 0) {
   process.exit(1);
 }
 
-const verifySource = `import postgres from '@prisma/orm-postgres/runtime';
+const orThrowResult = transformSource(orThrowFixture, {
+  filePath: 'or-throw-fixture.ts',
+  orThrow: true,
+});
+const orThrowSkipped = orThrowResult.manualReview.filter((m) => m.kind !== 'note');
+if (orThrowSkipped.length > 0) {
+  console.error('Unexpected orThrow manualReview items:', orThrowSkipped);
+  process.exit(1);
+}
+if (orThrowResult.transformedCount !== 3) {
+  console.error('Expected 3 transformed orThrow queries, got', orThrowResult.transformedCount);
+  process.exit(1);
+}
+
+const contractPreamble = `import postgres from '@prisma/orm-postgres/runtime';
 import { defineContract, field, model, rel, type } from '@prisma/orm-postgres/contract-builder';
 
 const User = model('User', {
@@ -121,9 +156,16 @@ const UserWithPosts = User.relations({
 });
 
 const contract = defineContract({ models: { User: UserWithPosts, Post } });
-const db = postgres({ contract });
+const db = postgres({ contract });`;
+
+const verifySource = `${contractPreamble}
 
 ${result.code}
+`;
+
+const verifyOrThrowSource = `${orThrowResult.code}
+
+${contractPreamble}
 `;
 
 fs.mkdirSync(targetDir, { recursive: true });
@@ -139,16 +181,17 @@ fs.writeFileSync(
         noEmit: true,
         skipLibCheck: true,
       },
-      include: ['verify.ts'],
+      include: ['verify.ts', 'verify-or-throw.ts'],
     },
     null,
     2,
   ),
 );
 fs.writeFileSync(path.join(targetDir, 'verify.ts'), verifySource);
+fs.writeFileSync(path.join(targetDir, 'verify-or-throw.ts'), verifyOrThrowSource);
 
 const tscBin = path.join(targetDir, 'node_modules', '.bin', 'tsc');
 execFileSync(tscBin, ['--noEmit'], { cwd: targetDir, stdio: 'inherit' });
 console.log(
-  `Verified ${result.transformedCount} transformed queries against Prisma 8 types in ${path.relative(process.cwd(), __dirname)}`,
+  `Verified ${result.transformedCount + orThrowResult.transformedCount} transformed queries (including ${orThrowResult.transformedCount} --or-throw) against Prisma 8 types in ${path.relative(process.cwd(), __dirname)}`,
 );

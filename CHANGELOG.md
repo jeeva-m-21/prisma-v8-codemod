@@ -2,6 +2,14 @@
 
 All notable changes to `prisma-v8-codemod` are documented in this file.
 
+## [0.3.6] - 2026-12-06
+
+### Added
+- Scan and flag legacy Prisma 7 error handling (`e.code === "P20xx"`, `switch (e.code)` cases, `instanceof PrismaClientKnownRequestError` / `PrismaClientValidationError` / `PrismaClientUnknownRequestError`, and their imports from `@prisma/client` or `@prisma/client/runtime/*`) per Prisma ADR 305, even in files with no rewritten queries.
+- Flag `try` blocks wrapping multiple rewritten writes when their `catch` inspects legacy Prisma 7 errors.
+- Added opt-in `--or-throw` CLI flag and `TransformOptions.orThrow` option to wrap rewritten single-row `update`/`delete` (or `updateFirst`/`deleteFirst`) calls with an inserted `orThrow()` / `NotFoundError` helper while preserving default mode output unchanged.
+- Documented Prisma 8 error handling and `--or-throw` in `README.md`, informed by community feedback in [prisma/orm#31363](https://github.com/prisma/orm/discussions/31363).
+
 ## [0.3.5] - 2026-12-04
 
 ### Added

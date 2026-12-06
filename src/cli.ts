@@ -9,6 +9,7 @@ interface CliArgs {
   dry: boolean;
   write: boolean;
   failOnReview: boolean;
+  orThrow: boolean;
   clientName: string;
   ormName: string;
   schemaName: string;
@@ -30,6 +31,7 @@ Options:
   --dry                     Preview changes without writing files (default if --write omitted)
   --write                   Write transformed files to disk
   --fail-on-review          Exit with code 1 if any queries require manual review
+  --or-throw                Wrap single-row update/delete with an inserted orThrow() helper
   --client <expr>           Prisma 7 client identifier/expression (default: "prisma")
   --orm <expr>              Prisma 8 ORM root expression (default: "db.orm")
   --schema <name>           Default Prisma 8 schema namespace (default: "public")
@@ -45,6 +47,7 @@ export function parseCliArgs(argv: string[]): CliArgs {
     dry: false,
     write: false,
     failOnReview: false,
+    orThrow: false,
     clientName: 'prisma',
     ormName: 'db.orm',
     schemaName: 'public',
@@ -64,6 +67,8 @@ export function parseCliArgs(argv: string[]): CliArgs {
       args.write = true;
     } else if (token === '--fail-on-review') {
       args.failOnReview = true;
+    } else if (token === '--or-throw') {
+      args.orThrow = true;
     } else if (token === '--client') {
       const val = argv[++i];
       if (!val) throw new Error('Missing value for --client');
@@ -214,6 +219,7 @@ function main(): void {
       ormName: args.ormName,
       schemaName: args.schemaName,
       target: args.target,
+      orThrow: args.orThrow,
       models,
     });
 
