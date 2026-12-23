@@ -2,6 +2,20 @@
 
 All notable changes to `prisma-v8-codemod` are documented in this file.
 
+## [0.3.7] - 2026-12-23
+
+### Added
+- Flag rewritten `$transaction` blocks containing multiple writes including an unwrapped single-row `update`/`delete` in default mode, warning of silent partial commits and recommending `--or-throw` (from [prisma/orm#31363](https://github.com/prisma/orm/discussions/31363#discussioncomment-20467460)).
+- Detect `['P2025', ...].includes(err?.code)` legacy error checks as well as `PrismaClientInitializationError` and `PrismaClientRustPanicError`.
+- Added `-v` / `--version` CLI flag.
+
+### Fixed
+- Preserve leading string-literal directives (e.g. `'use client'`, `'use server'`) when inserting the `--or-throw` helper into files without imports.
+- Detect top-level `NotFoundError` collisions alongside `orThrow` under `--or-throw`, and check for the generated helper via AST rather than raw text matching.
+- Enforce `whereUnique` strictness checks on `upsert` (shared with `findUnique`/`findUniqueOrThrow`) and flag conditional expressions with null/undefined branches (`cond ? id : null`).
+- Strip `//` and `/* ... */` comments before matching `model` blocks in `parsePrismaSchema`.
+- Trim common prefix/suffix lines and bound memory in the CLI LCS dry-run diff for very large files.
+
 ## [0.3.6] - 2026-12-06
 
 ### Added
