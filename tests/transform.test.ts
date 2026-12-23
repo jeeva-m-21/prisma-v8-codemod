@@ -108,7 +108,9 @@ describe('transformSource', () => {
     const res = transformSource(input);
     expect(res.changed).toBe(true);
     expect(res.transformedCount).toBe(3);
-    expect(res.manualReview.filter((m) => m.kind !== 'note')).toEqual([]);
+    const reviewItems = res.manualReview.filter((m) => m.kind !== 'note');
+    expect(reviewItems).toHaveLength(1);
+    expect(reviewItems[0]?.reason).toContain('silently commit');
     expect(res.manualReview.filter((m) => m.kind === 'note')).toHaveLength(1);
     expect(res.code).toContain(`await db.transaction(async (tx) => {`);
     expect(res.code).toContain(`await tx.orm.public.User.create({ name: "Jane" });`);
@@ -301,10 +303,12 @@ describe('transformSource', () => {
     expect(res.transformedCount).toBe(3);
     expect(res.code).toContain(`tx.orm.public.User.where({ id: 1 }).update({ name: 'Ada' })`);
     expect(res.code).toContain(`tx.orm.public.User.where({ id: 2 }).delete()`);
-    expect(res.manualReview).toHaveLength(2);
-    expect(res.manualReview.every((m) => m.kind === 'note' && m.reason.includes('P2025'))).toBe(
-      true,
-    );
+    const notes = res.manualReview.filter((m) => m.kind === 'note');
+    expect(notes).toHaveLength(2);
+    expect(notes.every((m) => m.reason.includes('P2025'))).toBe(true);
+    const warnings = res.manualReview.filter((m) => m.kind !== 'note');
+    expect(warnings).toHaveLength(1);
+    expect(warnings[0]?.reason).toContain('silently commit');
   });
 
   it('handles red-team edge cases safely without silent wrong rewrites', () => {
@@ -550,5 +554,150 @@ describe('transformSource', () => {
       (err: unknown) => err instanceof Error && err.constructor.name === 'NotFoundError',
     );
     await expect(updateWithOutcome('reject')).rejects.toBe(customErr);
+  });
+
+  it('flags transaction atomicity risk in default mode and rolls back under --or-throw', async () => {
+    const input = `
+      export async function createAndUpdate(id: number, name: string) {
+        return prisma.$transaction(async (tx) => {
+          await tx.order.create({ data: { total: 100 } });
+          return tx.user.update({ where: { id }, data: { name } });
+        });
+      }
+    `;
+
+    // Default mode: emits transaction-atomicity manual review warning
+    const defaultRes = transformSource(input);
+    expect(defaultRes.changed).toBe(true);
+    const atomicityWarnings = defaultRes.manualReview.filter(
+      (m) => m.kind !== 'note' && m.reason.includes('silently commit'),
+    );
+    expect(atomicityWarnings).toHaveLength(1);
+
+    // --or-throw mode: no atomicity warning, and runtime rollback happens when update returns null
+    const orThrowRes = transformSource(input, { orThrow: true });
+    expect(orThrowRes.changed).toBe(true);
+    expect(
+      orThrowRes.manualReview.filter((m) => m.kind !== 'note' && m.reason.includes('silently commit')),
+    ).toHaveLength(0);
+    expect(orThrowRes.code).toContain(
+      `orThrow(tx.orm.public.User.where({ id }).update({ name }))`,
+    );
+
+    const js = ts.transpileModule(
+      orThrowRes.code
+        .replace(/prisma\.\$transaction/, 'db.transaction')
+        .replace(/tx\.orm\.public\.Order\.create\(\{ total: 100 \}\)/, 'tx.createOrder({ total: 100 })')
+        .replace(/tx\.orm\.public\.User\.where\(\{ id \}\)\.update\(\{ name \}\)/, 'tx.updateUser(id, name)'),
+      { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } },
+    ).outputText;
+
+    let committedOrders: Array<{ total: number }> = [];
+    const db = {
+      async transaction<T>(fn: (tx: { createOrder: (d: { total: number }) => Promise<void>; updateUser: (id: number, name: string) => Promise<{ id: number; name: string } | null> }) => Promise<T>): Promise<T> {
+        const pendingOrders: Array<{ total: number }> = [];
+        const tx = {
+          async createOrder(d: { total: number }) {
+            pendingOrders.push(d);
+          },
+          async updateUser(id: number, name: string) {
+            return id === 1 ? { id, name } : null;
+          },
+        };
+        const result = await fn(tx);
+        committedOrders = [...committedOrders, ...pendingOrders];
+        return result;
+      },
+    };
+
+    const moduleExports: Record<string, unknown> = {};
+    vm.runInNewContext(js, { exports: moduleExports, db, Error, Promise });
+    const createAndUpdate = moduleExports.createAndUpdate as (id: number, name: string) => Promise<unknown>;
+
+    await expect(createAndUpdate(999, 'Ghost')).rejects.toSatisfy(
+      (err: unknown) => err instanceof Error && err.constructor.name === 'NotFoundError',
+    );
+    expect(committedOrders).toHaveLength(0);
+
+    await expect(createAndUpdate(1, 'Ada')).resolves.toEqual({ id: 1, name: 'Ada' });
+    expect(committedOrders).toEqual([{ total: 100 }]);
+  });
+
+  it('preserves leading directives and avoids NotFoundError collisions under --or-throw', () => {
+    const directiveInput = [
+      `'use server';`,
+      `export async function rename(id: number, name: string) {`,
+      `  return prisma.user.update({ where: { id }, data: { name } });`,
+      `}`,
+    ].join('\n');
+    const directiveRes = transformSource(directiveInput, { orThrow: true });
+    expect(directiveRes.code.startsWith(`'use server';`)).toBe(true);
+    expect(directiveRes.code.indexOf(`'use server';`)).toBeLessThan(
+      directiveRes.code.indexOf('class NotFoundError extends Error {}'),
+    );
+
+    const notFoundConflictInput = [
+      `class NotFoundError extends Error {}`,
+      `await prisma.user.delete({ where: { id: 1 } });`,
+    ].join('\n');
+    const conflictRes = transformSource(notFoundConflictInput, { orThrow: true });
+    expect(conflictRes.code).not.toContain('orThrow(db.orm');
+    expect(
+      conflictRes.manualReview.some((m) => m.reason.includes('"NotFoundError" conflicts with --or-throw')),
+    ).toBe(true);
+  });
+
+  it('enforces whereUnique strictness on upsert and conditional expressions', () => {
+    const upsertMultiField = `await prisma.user.upsert({ where: { email: 'a@b.com', tenantId: 1 }, create: { email: 'a@b.com' }, update: { name: 'A' } });`;
+    const upsertMultiRes = transformSource(upsertMultiField);
+    expect(upsertMultiRes.changed).toBe(false);
+    expect(upsertMultiRes.manualReview[0]?.reason).toContain('upsert');
+
+    const upsertNullish = `await prisma.user.upsert({ where: { email: maybeEmail ?? undefined }, create: { email: 'a@b.com' }, update: { name: 'A' } });`;
+    const upsertNullishRes = transformSource(upsertNullish);
+    expect(upsertNullishRes.changed).toBe(false);
+    expect(upsertNullishRes.manualReview[0]?.reason).toContain('ORM.ARGUMENT_INVALID');
+
+    const conditionalWhere = `await prisma.user.findUnique({ where: { id: cond ? id : null } });`;
+    const condRes = transformSource(conditionalWhere);
+    expect(condRes.changed).toBe(false);
+    expect(condRes.manualReview[0]?.reason).toContain('ORM.ARGUMENT_INVALID');
+  });
+
+  it('detects array includes error checks and additional PrismaClient error classes', () => {
+    const input = `
+      import { PrismaClientInitializationError, PrismaClientRustPanicError } from '@prisma/client';
+      function isRetryable(err: any) {
+        if (err instanceof PrismaClientInitializationError) return true;
+        if (err instanceof PrismaClientRustPanicError) return false;
+        return ['P2025', 'P2002'].includes(err?.code);
+      }
+    `;
+    const res = transformSource(input);
+    expect(res.changed).toBe(false);
+    expect(res.manualReview.some((m) => m.snippet.includes("['P2025', 'P2002'].includes"))).toBe(true);
+    expect(res.manualReview.some((m) => m.snippet.includes('PrismaClientInitializationError'))).toBe(true);
+    expect(res.manualReview.some((m) => m.snippet.includes('PrismaClientRustPanicError'))).toBe(true);
+  });
+
+  it('ignores commented-out models in parsePrismaSchema', () => {
+    const schema = `
+      // model Ghost {
+      //   id Int @id
+      // }
+      /*
+      model Shadow {
+        id Int @id
+      }
+      */
+      model RealUser {
+        id Int @id
+        @@schema("app")
+      }
+    `;
+    const models = parsePrismaSchema(schema);
+    expect(models.has('ghost')).toBe(false);
+    expect(models.has('shadow')).toBe(false);
+    expect(models.get('realUser')).toEqual({ modelName: 'RealUser', schema: 'app' });
   });
 });

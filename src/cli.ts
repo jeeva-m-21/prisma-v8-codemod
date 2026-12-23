@@ -15,6 +15,7 @@ interface CliArgs {
   schemaName: string;
   target: PrismaTarget;
   prismaSchemaPath?: string;
+  version: boolean;
   help: boolean;
 }
 
@@ -37,8 +38,15 @@ Options:
   --schema <name>           Default Prisma 8 schema namespace (default: "public")
   --target <version>        Target Prisma 8 API: "rc.28" or "8.0.1-dev" (default: "rc.28")
   --prisma-schema <path>    Path to schema.prisma for exact model & @@schema mapping
+  -v, --version             Show version number
   -h, --help                Show this help message
 `);
+}
+
+function getPackageVersion(): string {
+  const pkgUrl = new URL('../package.json', import.meta.url);
+  const pkg = JSON.parse(fs.readFileSync(pkgUrl, 'utf8')) as { version?: string };
+  return pkg.version ?? '0.0.0';
 }
 
 export function parseCliArgs(argv: string[]): CliArgs {
@@ -52,6 +60,7 @@ export function parseCliArgs(argv: string[]): CliArgs {
     ormName: 'db.orm',
     schemaName: 'public',
     target: 'rc.28',
+    version: false,
     help: false,
   };
 
@@ -61,6 +70,8 @@ export function parseCliArgs(argv: string[]): CliArgs {
 
     if (token === '-h' || token === '--help') {
       args.help = true;
+    } else if (token === '-v' || token === '--version') {
+      args.version = true;
     } else if (token === '--dry' || token === '--dry-run') {
       args.dry = true;
     } else if (token === '--write' || token === '-w') {
@@ -147,15 +158,38 @@ function printLineDiff(filePath: string, before: string, after: string): void {
 
   const a = before.split('\n');
   const b = after.split('\n');
-  const m = a.length;
-  const n = b.length;
+  // Trim common prefix and suffix before running LCS to keep memory bounded
+  let start = 0;
+  while (start < a.length && start < b.length && a[start] === b[start]) {
+    start++;
+  }
+  let endA = a.length - 1;
+  let endB = b.length - 1;
+  while (endA >= start && endB >= start && a[endA] === b[endB]) {
+    endA--;
+    endB--;
+  }
+
+  const m = endA - start + 1;
+  const n = endB - start + 1;
+  if (m === 0 && n === 0) return;
+
+  if (m * n > 2_000_000) {
+    for (let i = 0; i < m; i++) {
+      console.log(`- L${start + i + 1}: ${a[start + i]}`);
+    }
+    for (let j = 0; j < n; j++) {
+      console.log(`+ L${start + j + 1}: ${b[start + j]}`);
+    }
+    return;
+  }
 
   // LCS table for clean line-by-line diff without shifting subsequent line numbers
   const dp: number[][] = Array.from({ length: m + 1 }, () => Array<number>(n + 1).fill(0));
   for (let i = m - 1; i >= 0; i--) {
     for (let j = n - 1; j >= 0; j--) {
       dp[i]![j] =
-        a[i] === b[j]
+        a[start + i] === b[start + j]
           ? 1 + dp[i + 1]![j + 1]!
           : Math.max(dp[i + 1]![j]!, dp[i]![j + 1]!);
     }
@@ -164,14 +198,14 @@ function printLineDiff(filePath: string, before: string, after: string): void {
   let i = 0;
   let j = 0;
   while (i < m || j < n) {
-    if (i < m && j < n && a[i] === b[j]) {
+    if (i < m && j < n && a[start + i] === b[start + j]) {
       i++;
       j++;
     } else if (j < n && (i === m || dp[i]![j + 1]! >= dp[i + 1]![j]!)) {
-      console.log(`+ L${j + 1}: ${b[j]}`);
+      console.log(`+ L${start + j + 1}: ${b[start + j]}`);
       j++;
     } else if (i < m) {
-      console.log(`- L${i + 1}: ${a[i]}`);
+      console.log(`- L${start + i + 1}: ${a[start + i]}`);
       i++;
     }
   }
@@ -179,6 +213,11 @@ function printLineDiff(filePath: string, before: string, after: string): void {
 
 function main(): void {
   const args = parseCliArgs(process.argv.slice(2));
+
+  if (args.version) {
+    console.log(getPackageVersion());
+    process.exit(0);
+  }
 
   if (args.help || args.paths.length === 0) {
     printHelp();

@@ -30,13 +30,16 @@ export function toDelegateName(modelName: string): string {
  */
 export function parsePrismaSchema(schemaContent: string): Map<string, ModelSchemaInfo> {
   const models = new Map<string, ModelSchemaInfo>();
+  const strippedContent = schemaContent
+    .replace(/\/\*[\s\S]*?\*\//g, '')
+    .replace(/\/\/.*$/gm, '');
   const modelRegex = /^\s*model\s+([A-Za-z_][A-Za-z0-9_]*)\s*\{([\s\S]*?)^\s*\}/gm;
 
   const rawModels: Array<{ modelName: string; body: string }> = [];
   const allModelNames = new Set<string>();
 
   let match: RegExpExecArray | null;
-  while ((match = modelRegex.exec(schemaContent)) !== null) {
+  while ((match = modelRegex.exec(strippedContent)) !== null) {
     const modelName = match[1];
     const body = match[2] ?? '';
     if (!modelName) continue;

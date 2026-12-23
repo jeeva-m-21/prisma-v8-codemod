@@ -101,6 +101,8 @@ const LEGACY_PRISMA_ERROR_CLASSES = new Set([
   'PrismaClientKnownRequestError',
   'PrismaClientValidationError',
   'PrismaClientUnknownRequestError',
+  'PrismaClientInitializationError',
+  'PrismaClientRustPanicError',
 ]);
 const LEGACY_PRISMA_ERROR_REASON =
   'Prisma 8 has no P20xx error codes or PrismaClient*Error classes (ADR 305); this error handling will no longer match';
@@ -606,7 +608,27 @@ function isNullishOrFallbackExpression(node: Node): boolean {
       return isNullishOrFallbackExpression(node.getRight());
     }
   }
+  if (Node.isConditionalExpression(node)) {
+    return (
+      isNullishOrFallbackExpression(node.getWhenTrue()) ||
+      isNullishOrFallbackExpression(node.getWhenFalse())
+    );
+  }
   return false;
+}
+
+function validateUniqueWhere(methodName: string, whereNode: Node): string | undefined {
+  if (!Node.isObjectLiteralExpression(whereNode) || whereNode.getProperties().length !== 1) {
+    return `Method "${methodName}" with multiple or non-literal "where" fields requires manual review (Prisma 8 whereUnique() only accepts a single unique constraint)`;
+  }
+  const uniqueProp = whereNode.getProperties()[0]!;
+  if (Node.isPropertyAssignment(uniqueProp)) {
+    const init = uniqueProp.getInitializer();
+    if (init && isNullishOrFallbackExpression(init)) {
+      return `Method "${methodName}" with nullable/undefined "where.${uniqueProp.getName()}" requires manual review (Prisma 8 whereUnique() throws ORM.ARGUMENT_INVALID on null/undefined)`;
+    }
+  }
+  return undefined;
 }
 
 function buildReplacement(
@@ -672,22 +694,9 @@ function buildReplacement(
     const whereChains: string[] = [];
     if (whereOpt) {
       if (isUnique) {
-        if (
-          !Node.isObjectLiteralExpression(whereOpt.node) ||
-          whereOpt.node.getProperties().length !== 1
-        ) {
-          return {
-            skipReason: `Method "${methodName}" with multiple or non-literal "where" fields requires manual review (Prisma 8 whereUnique() only accepts a single unique constraint)`,
-          };
-        }
-        const uniqueProp = whereOpt.node.getProperties()[0]!;
-        if (Node.isPropertyAssignment(uniqueProp)) {
-          const init = uniqueProp.getInitializer();
-          if (init && isNullishOrFallbackExpression(init)) {
-            return {
-              skipReason: `Method "${methodName}" with nullable/undefined "where.${uniqueProp.getName()}" requires manual review (Prisma 8 whereUnique() throws ORM.ARGUMENT_INVALID on null/undefined)`,
-            };
-          }
+        const uniqueErr = validateUniqueWhere(methodName, whereOpt.node);
+        if (uniqueErr) {
+          return { skipReason: uniqueErr };
         }
       }
       const res = buildWhereChains(whereOpt.node, paramName, !isUnique);
@@ -907,6 +916,10 @@ function buildReplacement(
     if (!where || !create || !update) {
       return { skipReason: `Method "upsert" requires "where", "create", and "update"` };
     }
+    const uniqueErr = validateUniqueWhere('upsert', where.node);
+    if (uniqueErr) {
+      return { skipReason: uniqueErr };
+    }
     const upsertWhereRes = buildWhereChains(where.node, paramName, false);
     if ('skipReason' in upsertWhereRes) {
       return { skipReason: upsertWhereRes.skipReason };
@@ -995,6 +1008,20 @@ function findLegacyPrismaErrorNodes(root: Node): Node[] {
     }
   }
 
+  for (const call of root.getDescendantsOfKind(SyntaxKind.CallExpression)) {
+    const callee = call.getExpression();
+    if (!Node.isPropertyAccessExpression(callee) || callee.getName() !== 'includes') continue;
+    const args = call.getArguments();
+    if (args.length !== 1 || !isCodePropertyAccess(args[0]!)) continue;
+    const target = unwrapExpression(callee.getExpression());
+    if (
+      Node.isArrayLiteralExpression(target) &&
+      target.getElements().some((el) => isLegacyPrismaErrorCodeLiteral(el))
+    ) {
+      matches.push(call);
+    }
+  }
+
   for (const sw of root.getDescendantsOfKind(SyntaxKind.SwitchStatement)) {
     if (!isCodePropertyAccess(sw.getExpression())) continue;
     for (const clause of sw.getClauses()) {
@@ -1019,24 +1046,54 @@ function findLegacyPrismaErrorNodes(root: Node): Node[] {
   return matches;
 }
 
-function findTopLevelOrThrow(sourceFile: SourceFile): Node | undefined {
+function findTopLevelSymbol(sourceFile: SourceFile, name: string): Node | undefined {
   for (const stmt of sourceFile.getStatements()) {
-    if (Node.isFunctionDeclaration(stmt) && stmt.getName() === 'orThrow') return stmt;
-    if (Node.isClassDeclaration(stmt) && stmt.getName() === 'orThrow') return stmt;
+    if (Node.isFunctionDeclaration(stmt) && stmt.getName() === name) return stmt;
+    if (Node.isClassDeclaration(stmt) && stmt.getName() === name) return stmt;
     if (Node.isVariableStatement(stmt)) {
       for (const decl of stmt.getDeclarationList().getDeclarations()) {
-        if (decl.getName() === 'orThrow') return decl;
+        if (decl.getName() === name) return decl;
       }
     }
     if (Node.isImportDeclaration(stmt)) {
-      if (stmt.getDefaultImport()?.getText() === 'orThrow') return stmt;
+      if (stmt.getDefaultImport()?.getText() === name) return stmt;
       for (const ni of stmt.getNamedImports()) {
         const localName = ni.getAliasNode()?.getText() ?? ni.getName();
-        if (localName === 'orThrow') return stmt;
+        if (localName === name) return stmt;
       }
     }
   }
   return undefined;
+}
+
+function isGeneratedOrThrowHelper(
+  existingOrThrow: Node | undefined,
+  existingNotFoundError: Node | undefined,
+): boolean {
+  if (!existingOrThrow || !Node.isFunctionDeclaration(existingOrThrow)) return false;
+  if (!existingNotFoundError || !Node.isClassDeclaration(existingNotFoundError)) return false;
+  const body = existingOrThrow.getBody()?.getText() ?? '';
+  return body.includes('if (row === null) throw new NotFoundError(message);');
+}
+
+function findHelperInsertIndex(sourceFile: SourceFile): number {
+  const imports = sourceFile.getImportDeclarations();
+  if (imports.length > 0) {
+    return imports[imports.length - 1]!.getChildIndex() + 1;
+  }
+  const statements = sourceFile.getStatements();
+  let insertIdx = 0;
+  for (const stmt of statements) {
+    if (Node.isExpressionStatement(stmt)) {
+      const expr = stmt.getExpression();
+      if (Node.isStringLiteral(expr)) {
+        insertIdx += 1;
+        continue;
+      }
+    }
+    break;
+  }
+  return insertIdx;
 }
 
 function recordEnclosingTryWrites(call: CallExpression, tryWrites: TryStatement[]): void {
@@ -1055,6 +1112,8 @@ interface ScopeTransformResult {
   transformedCount: number;
   orThrowWrappedCount: number;
   sawSingleRowUpdateOrDelete: boolean;
+  unwrappedSingleRowUpdateOrDeleteCount: number;
+  writeCount: number;
 }
 
 function transformScopeCalls(
@@ -1072,6 +1131,8 @@ function transformScopeCalls(
   let transformedCount = 0;
   let orThrowWrappedCount = 0;
   let sawSingleRowUpdateOrDelete = false;
+  let unwrappedSingleRowUpdateOrDeleteCount = 0;
+  let writeCount = 0;
 
   // Flag tagged-template raw SQL calls (e.g. prisma.$executeRaw`...`, tx.$queryRaw`...`)
   const taggedTemplates = [
@@ -1180,6 +1241,18 @@ function transformScopeCalls(
         transformedCount += innerRes.transformedCount;
         orThrowWrappedCount += innerRes.orThrowWrappedCount;
         if (innerRes.sawSingleRowUpdateOrDelete) sawSingleRowUpdateOrDelete = true;
+        if (innerRes.writeCount > 0) writeCount += innerRes.writeCount;
+        unwrappedSingleRowUpdateOrDeleteCount += innerRes.unwrappedSingleRowUpdateOrDeleteCount;
+        if (innerRes.writeCount >= 2 && innerRes.unwrappedSingleRowUpdateOrDeleteCount > 0) {
+          const { line, column } = sourceFile.getLineAndColumnAtPos(call.getStart());
+          manualReview.push({
+            filePath: sourceFile.getFilePath(),
+            line,
+            column,
+            reason: `Transaction contains ${innerRes.writeCount} writes including ${innerRes.unwrappedSingleRowUpdateOrDeleteCount} single-row update/delete returning null; earlier writes may silently commit if no row matches (re-run with --or-throw to roll back inside the transaction)`,
+            snippet: getSnippet(call),
+          });
+        }
         expr.replaceWithText(`${getDbRoot(ormName)}.transaction`);
         transformedCount += 1;
         continue;
@@ -1267,11 +1340,15 @@ function transformScopeCalls(
 
     if (methodName === 'update' || methodName === 'delete') {
       sawSingleRowUpdateOrDelete = true;
+      if (!result.wrappedWithOrThrow) {
+        unwrappedSingleRowUpdateOrDeleteCount += 1;
+      }
     }
     if (result.wrappedWithOrThrow) {
       orThrowWrappedCount += 1;
     }
     if (WRITE_METHODS.has(methodName)) {
+      writeCount += 1;
       recordEnclosingTryWrites(call, rewrittenWriteTryStmts);
     }
 
@@ -1290,7 +1367,13 @@ function transformScopeCalls(
     transformedCount += 1;
   }
 
-  return { transformedCount, orThrowWrappedCount, sawSingleRowUpdateOrDelete };
+  return {
+    transformedCount,
+    orThrowWrappedCount,
+    sawSingleRowUpdateOrDelete,
+    unwrappedSingleRowUpdateOrDeleteCount,
+    writeCount,
+  };
 }
 
 /**
@@ -1303,11 +1386,19 @@ export function transformSourceFile(
   const manualReview: ManualReviewItem[] = [];
   const rewrittenWriteTryStmts: TryStatement[] = [];
   const wantOrThrow = options.orThrow ?? false;
-  const existingOrThrow = wantOrThrow ? findTopLevelOrThrow(sourceFile) : undefined;
-  const hasOurHelper =
-    Boolean(existingOrThrow) &&
-    sourceFile.getFullText().includes('if (row === null) throw new NotFoundError(message);');
-  const effectiveOrThrow = wantOrThrow && (!existingOrThrow || hasOurHelper);
+  const existingOrThrow = wantOrThrow ? findTopLevelSymbol(sourceFile, 'orThrow') : undefined;
+  const existingNotFoundError = wantOrThrow
+    ? findTopLevelSymbol(sourceFile, 'NotFoundError')
+    : undefined;
+  const hasOurHelper = isGeneratedOrThrowHelper(existingOrThrow, existingNotFoundError);
+  const conflictingSymbol =
+    !hasOurHelper && wantOrThrow ? existingOrThrow ?? existingNotFoundError : undefined;
+  const conflictingSymbolName = existingOrThrow
+    ? 'orThrow'
+    : existingNotFoundError
+      ? 'NotFoundError'
+      : undefined;
+  const effectiveOrThrow = wantOrThrow && (!conflictingSymbol || hasOurHelper);
 
   const scopeRes = transformScopeCalls(
     sourceFile,
@@ -1324,15 +1415,14 @@ export function transformSourceFile(
     rewrittenWriteTryStmts,
   );
 
-  if (wantOrThrow && existingOrThrow && !hasOurHelper && scopeRes.sawSingleRowUpdateOrDelete) {
-    const { line, column } = sourceFile.getLineAndColumnAtPos(existingOrThrow.getStart());
+  if (conflictingSymbol && conflictingSymbolName && scopeRes.sawSingleRowUpdateOrDelete) {
+    const { line, column } = sourceFile.getLineAndColumnAtPos(conflictingSymbol.getStart());
     manualReview.push({
       filePath: sourceFile.getFilePath(),
       line,
       column,
-      reason:
-        'Existing top-level "orThrow" conflicts with --or-throw helper; skipped orThrow() wrapping in this file',
-      snippet: getSnippet(existingOrThrow),
+      reason: `Existing top-level "${conflictingSymbolName}" conflicts with --or-throw helper; skipped orThrow() wrapping in this file`,
+      snippet: getSnippet(conflictingSymbol),
     });
   }
 
@@ -1366,13 +1456,11 @@ export function transformSourceFile(
   }
 
   if (scopeRes.orThrowWrappedCount > 0 && !hasOurHelper) {
-    const imports = sourceFile.getImportDeclarations();
-    if (imports.length > 0) {
-      const lastImport = imports[imports.length - 1]!;
-      sourceFile.insertStatements(lastImport.getChildIndex() + 1, `\n${OR_THROW_HELPER}`);
-    } else {
-      sourceFile.insertStatements(0, `${OR_THROW_HELPER}\n`);
-    }
+    const insertIdx = findHelperInsertIndex(sourceFile);
+    const hasImports = sourceFile.getImportDeclarations().length > 0;
+    const prefix = hasImports || insertIdx > 0 ? '\n' : '';
+    const suffix = hasImports || insertIdx > 0 ? '' : '\n';
+    sourceFile.insertStatements(insertIdx, `${prefix}${OR_THROW_HELPER}${suffix}`);
   }
 
   manualReview.sort((a, b) => a.line - b.line || a.column - b.column);
